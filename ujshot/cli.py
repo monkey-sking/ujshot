@@ -219,6 +219,10 @@ def _cmd_run(args) -> int:
             return 2
 
     dev.prepare(udid, cfg.appearance)
+    if cfg.appearance == 'light' and '--ui-test-light' not in fl.launch_args:
+        fl.launch_args.append('--ui-test-light')
+    elif cfg.appearance == 'dark' and '--ui-test-dark' not in fl.launch_args:
+        fl.launch_args.append('--ui-test-dark')
     if args.launch_arg:
         fl.extra_launch_args = list(args.launch_arg)
         fl.launch_args = list(fl.launch_args) + [a for a in args.launch_arg if a not in fl.launch_args]
@@ -282,6 +286,15 @@ def _cmd_run(args) -> int:
         if version["label"]:
             board.write_versions(bdir, side, version["label"], round_build=round_build)
             print(f"  版本 → {side}: {version['label']}（写进 versions.json）")
+        from . import navmap
+        navmap.sync_board_meta(
+            bdir,
+            flow=fl,
+            udid=udid,
+            bundle_id=cfg.bundle_id,
+            app_path=args.app or "",
+            version=version,
+        )
         print(f"评审板：{bdir}")
         app_prefix = "light/" if cfg.appearance == "light" else ""
         dest_label = app_prefix or "根目录"

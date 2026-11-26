@@ -157,6 +157,7 @@ ocr/*.json      OCR 行 + 归一化坐标
 | `op` | 必填 | 可选 | 说明 |
 |---|---|---|---|
 | `shot` | `id` | `title` `note` `parent` `expect` `expectAbsent` | 截一屏并判定。`id` 同时是文件名，必须唯一 |
+| `longshot` | `id` | `title` `note` `parent` `maxScrolls` `scrollRatio` `wait` `duration` `expect` `expectAbsent` | 自动慢滑截多屏并去重拼接为长图；对全帧 OCR 并集断言后滑回顶部（缺 Pillow 时降级为 `shot`） |
 | `tap` | 见下 | `wait` `dangerous` `optional` | `id` / `label` / `x`+`y` 任一定位方式 |
 | `ensure` | `text` | `then` `retries` `wait` | 确保文案在屏幕上；不在就点 `then` 里的目标重试 |
 | `swipe` | — | `from` `to` `wait` | 纵向滑，`from`/`to` 是屏高比例（0.75 → 0.32） |

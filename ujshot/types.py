@@ -33,10 +33,11 @@ class Step:
     parent: Optional[str] = None
     how: str = ""
     error: str = ""
+    frames: Optional[int] = None
 
     def as_dict(self) -> Dict[str, Any]:
         d = {"id": self.id, "title": self.title, "ok": self.ok}
-        for k in ("verdict", "diff_pct", "nodes", "note", "parent", "how", "error"):
+        for k in ("verdict", "diff_pct", "nodes", "note", "parent", "how", "error", "frames"):
             v = getattr(self, k)
             if v not in (None, "", 0) or k == "nodes":
                 d[k] = v
@@ -50,7 +51,7 @@ class Step:
 
     @property
     def is_shot(self) -> bool:
-        return self.diff_pct is not None or self.nodes > 0
+        return self.diff_pct is not None or self.nodes > 0 or self.frames is not None
 
 
 @dataclass

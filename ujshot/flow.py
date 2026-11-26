@@ -18,11 +18,12 @@ _HAN_RE = re.compile(r"[\u4e00-\u9fff]")
 _SHOT_ID_THREE_PART_RE = re.compile(r"^\d{2,3}[a-z]?-[^-/\s]+-[^-/\s]+$")
 _SHOT_ID_EN_RE = re.compile(r"^\d{2,3}[a-z]?-[a-z0-9]+(?:-[a-z0-9]+)+$")
 
-OPS = {"shot", "tap", "swipe", "type", "wait", "expect", "launch", "back", "ensure",
+OPS = {"shot", "longshot", "tap", "swipe", "type", "wait", "expect", "launch", "back", "ensure",
        "clipboard", "key"}
 
 REQUIRED = {
     "shot": ("id",),
+    "longshot": ("id",),
     "tap": (),
     "swipe": (),
     "type": ("text",),
@@ -54,7 +55,7 @@ class Flow:
 
     @property
     def shot_ids(self) -> List[str]:
-        return [s["id"] for s in self.steps if s.get("op") == "shot"]
+        return [s["id"] for s in self.steps if s.get("op") in ("shot", "longshot")]
 
 
 def load(path: str, shot_id_style: str = "") -> Flow:
@@ -117,7 +118,7 @@ def validate(data: Dict[str, Any], path: str = "", shot_id_style: str = "") -> N
         for key in REQUIRED.get(op, ()):
             if key not in step:
                 raise FlowError(f"第 {i} 步（{op}）缺少必填字段 {key}{where}")
-        if op == "shot":
+        if op in ("shot", "longshot"):
             sid = step["id"]
             if sid in seen:
                 raise FlowError(f"第 {i} 步 shot id 重复：{sid}{where}（id 也是图片文件名）")
@@ -129,6 +130,20 @@ def validate(data: Dict[str, Any], path: str = "", shot_id_style: str = "") -> N
             else:
                 has_non_zh_id = True
             seen.add(sid)
+        if op == "longshot":
+            if "maxScrolls" in step and step["maxScrolls"] is not None:
+                ms = step["maxScrolls"]
+                if isinstance(ms, bool) or not isinstance(ms, int) or ms < 1:
+                    raise FlowError(f"第 {i} 步（longshot）maxScrolls 必须是 >= 1 的整数：{ms!r}{where}")
+            if "scrollRatio" in step and step["scrollRatio"] is not None:
+                sr = step["scrollRatio"]
+                if isinstance(sr, bool) or not isinstance(sr, (int, float)) or not (0 < float(sr) <= 1.0):
+                    raise FlowError(f"第 {i} 步（longshot）scrollRatio 必须在 (0, 1.0] 范围内：{sr!r}{where}")
+            for num_key in ("wait", "duration"):
+                if num_key in step and step[num_key] is not None:
+                    nv = step[num_key]
+                    if isinstance(nv, bool) or not isinstance(nv, (int, float)) or float(nv) < 0:
+                        raise FlowError(f"第 {i} 步（longshot）{num_key} 必须是非负数字：{nv!r}{where}")
         if op in ("tap", "ensure"):
             recovery = step.get("then") or []
             if isinstance(recovery, dict):

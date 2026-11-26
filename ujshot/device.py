@@ -198,7 +198,7 @@ def terminate(udid: str, bundle: str) -> None:
 def launch(udid: str, bundle: str, args=None) -> bool:
     if not bundle:
         raise ToolError("没有 bundle id：请在 ujshot.toml 的 [app] bundle_id 或 --bundle 指定")
-    r = run(["xcrun", "simctl", "launch", udid, bundle] + list(args or []), timeout=120)
+    r = run(["xcrun", "simctl", "launch", "--terminate-running-process", udid, bundle] + list(args or []), timeout=120)
     return r.returncode == 0
 
 
@@ -264,9 +264,23 @@ def tap_id(axe: str, udid: str, ident: str, post_delay: float = 0.6) -> bool:
     return r.returncode == 0
 
 
-def swipe(axe: str, udid: str, x1, y1, x2, y2) -> bool:
-    r = run([axe, "swipe", "--start-x", str(int(x1)), "--start-y", str(int(y1)),
-             "--end-x", str(int(x2)), "--end-y", str(int(y2)), "--udid", udid], timeout=120)
+def swipe(
+    axe: str,
+    udid: str,
+    x1,
+    y1,
+    x2,
+    y2,
+    duration: Optional[float] = None,
+    delta: Optional[int] = None,
+) -> bool:
+    cmd = [axe, "swipe", "--start-x", str(int(x1)), "--start-y", str(int(y1)),
+           "--end-x", str(int(x2)), "--end-y", str(int(y2)), "--udid", udid]
+    if duration is not None:
+        cmd.extend(["--duration", str(duration)])
+    if delta is not None:
+        cmd.extend(["--delta", str(int(delta))])
+    r = run(cmd, timeout=120)
     return r.returncode == 0
 
 

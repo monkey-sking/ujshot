@@ -49,6 +49,11 @@ try:
 except ImportError:  # pragma: no cover
     import ocr as _ocr  # type: ignore[no-redef]
 
+try:
+    from . import navmap as _navmap
+except ImportError:  # pragma: no cover
+    import navmap as _navmap  # type: ignore[no-redef]
+
 from . import config
 
 IMAGE_EXTS = {".png", ".jpg", ".jpeg", ".webp"}
@@ -691,6 +696,28 @@ def make_handler(registry: "BoardRegistry", sim: SimulatorController,
                 return None, "/__no_boards__"
             return Path(entry["dir"]), path
 
+        def _board_prefix(self) -> str:
+            raw_path = urllib.parse.urlparse(self.path).path
+            if raw_path.startswith("/b/"):
+                rest = raw_path[3:]
+                seg, _, _ = rest.partition("/")
+                if seg:
+                    return "/b/" + seg
+            return ""
+
+        def _read_json_body(self) -> Optional[Dict[str, Any]]:
+            length = int(self.headers.get("Content-Length", "0"))
+            raw = self.rfile.read(length) if length > 0 else b"{}"
+            try:
+                body = json.loads(raw.decode("utf-8")) if raw else {}
+            except Exception as exc:
+                self._send_json({"ok": False, "error": str(exc)}, status=HTTPStatus.BAD_REQUEST)
+                return None
+            if not isinstance(body, dict):
+                self._send_json({"ok": False, "error": "body must be a JSON object"}, status=HTTPStatus.BAD_REQUEST)
+                return None
+            return body
+
         # ------------------------------------------------------------------ GET
         def do_GET(self) -> None:
             directory, path = self._resolve()
@@ -776,6 +803,35 @@ def make_handler(registry: "BoardRegistry", sim: SimulatorController,
                     "updatedAt": data.get("updatedAt", ""),
                     "versions": versions,
                 })
+                return
+
+            if path == "/api/map":
+                qs = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query)
+                a_id = (qs.get("a", [""])[0] or "").strip() or None
+                b_id = (qs.get("b", [""])[0] or "").strip() or None
+                appearance = "light" if (qs.get("appearance", [""])[0] == "light") else "dark"
+                raw_mode = (qs.get("mode", ["ia"])[0] or "ia").strip().lower()
+                mode = "flow" if raw_mode == "flow" else "ia"
+                entry = next((b for b in registry.boards
+                              if Path(b["dir"]) == directory.resolve()), {})
+                payload = _navmap.build_map_payload(
+                    directory,
+                    a=a_id,
+                    b=b_id,
+                    appearance=appearance,
+                    board_name=entry.get("name", ""),
+                    url_prefix=self._board_prefix(),
+                    mode=mode,
+                )
+                self._send_json(payload)
+                return
+
+            if path in ("/api/map/icon", "/meta/appicon.png"):
+                icon_path = directory / ".meta" / "appicon.png"
+                if not icon_path.is_file():
+                    self.send_error(HTTPStatus.NOT_FOUND)
+                    return
+                self._send_file(icon_path)
                 return
 
             if path.startswith("/images/") or path.startswith("/after/"):
@@ -989,6 +1045,20 @@ def make_handler(registry: "BoardRegistry", sim: SimulatorController,
                 self._send_json({"ok": True, **result})
                 return
 
+            if path == "/api/map/placeholder":
+                try:
+                    created = _navmap.create_placeholder(
+                        directory,
+                        parent=str(body.get("parent") or "app"),
+                        title=str(body.get("title") or ""),
+                        note=str(body.get("note") or ""),
+                    )
+                except ValueError as exc:
+                    self._send_json({"ok": False, "error": str(exc)}, status=HTTPStatus.BAD_REQUEST)
+                    return
+                self._send_json({"ok": True, "placeholder": created})
+                return
+
             try:
                 if path == "/api/sim/tap":
                     sim.tap(float(body["xNorm"]), float(body["yNorm"]))
@@ -1031,6 +1101,56 @@ def make_handler(registry: "BoardRegistry", sim: SimulatorController,
                 self._send_json({"ok": False, "error": str(exc)}, status=HTTPStatus.INTERNAL_SERVER_ERROR)
                 return
 
+            self.send_error(HTTPStatus.NOT_FOUND)
+
+        # ---------------------------------------------------------------- PATCH
+        def do_PATCH(self) -> None:
+            directory, path = self._resolve()
+            if path in ("/__no_boards__", "/__missing_board__"):
+                self.send_error(HTTPStatus.NOT_FOUND)
+                return
+            body = self._read_json_body()
+            if body is None:
+                return
+            if path.startswith("/api/map/placeholder/"):
+                ph_id = urllib.parse.unquote(path[len("/api/map/placeholder/"):]).strip("/")
+                if not ph_id:
+                    self._send_json({"ok": False, "error": "missing placeholder id"}, status=HTTPStatus.BAD_REQUEST)
+                    return
+                try:
+                    updated = _navmap.update_placeholder(
+                        directory,
+                        ph_id,
+                        title=body["title"] if "title" in body else None,
+                        note=body["note"] if "note" in body else None,
+                        parent=body["parent"] if "parent" in body else None,
+                    )
+                except ValueError as exc:
+                    self._send_json({"ok": False, "error": str(exc)}, status=HTTPStatus.BAD_REQUEST)
+                    return
+                if updated is None:
+                    self._send_json({"ok": False, "error": f"placeholder not found: {ph_id}"}, status=HTTPStatus.NOT_FOUND)
+                    return
+                self._send_json({"ok": True, "placeholder": updated})
+                return
+            self.send_error(HTTPStatus.NOT_FOUND)
+
+        # --------------------------------------------------------------- DELETE
+        def do_DELETE(self) -> None:
+            directory, path = self._resolve()
+            if path in ("/__no_boards__", "/__missing_board__"):
+                self.send_error(HTTPStatus.NOT_FOUND)
+                return
+            if path.startswith("/api/map/placeholder/"):
+                ph_id = urllib.parse.unquote(path[len("/api/map/placeholder/"):]).strip("/")
+                if not ph_id:
+                    self._send_json({"ok": False, "error": "missing placeholder id"}, status=HTTPStatus.BAD_REQUEST)
+                    return
+                if not _navmap.delete_placeholder(directory, ph_id):
+                    self._send_json({"ok": False, "error": f"placeholder not found: {ph_id}"}, status=HTTPStatus.NOT_FOUND)
+                    return
+                self._send_json({"ok": True, "deleted": ph_id})
+                return
             self.send_error(HTTPStatus.NOT_FOUND)
 
     return ReviewBoardHandler

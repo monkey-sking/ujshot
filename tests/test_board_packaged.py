@@ -190,3 +190,30 @@ def test_reviewboard_html_multi_version_and_redesigned_cards():
     assert 'className = "status-row"' not in html
     assert 'id="hideOkToggle"' not in html
 
+
+def test_reviewboard_html_mindmap_and_long_shots():
+    html = reviewboard.HTML_ASSET.read_text(encoding="utf-8")
+    for token in (
+        "topViewMapBtn",
+        "mapView",
+        "mapCanvas",
+        "mapRoundASelect",
+        "mapRoundBSelect",
+        "mapChangedOnlyBtn",
+        "mapModalBackdrop",
+        "mapDialogBackdrop",
+        "function setTopView(",
+        "function fetchMapData(",
+        "function computeTidyTreeLayout(",
+        "function renderMap(",
+        "function openMapNodeCompare(",
+        "function closeMapModal(",
+        "function submitMapPlaceholderDialog(",
+        "function deleteMapPlaceholder(",
+        "function syncLongShellStates(",
+        "curtainScrollShell",
+        "/api/map",
+        "/api/map/placeholder",
+    ):
+        assert token in html, f"缺少导图或长图要素：{token}"
+

@@ -16,11 +16,13 @@ import json
 import os
 import re
 import sys
+import tempfile
 import time
 from typing import List, Optional, Tuple
 
 from . import device as dev
 from . import ocr
+from . import stitch
 from .flow import Flow
 from .types import Device, RunResult, Step
 
@@ -184,7 +186,8 @@ class Runner:
             if dev.find(nodes, ident=ident):
                 ok = dev.tap_id(self.axe, self.udid, ident)
                 self.wait(wait)
-                return ok, f"id:{ident}"
+                if ok:
+                    return True, f"id:{ident}"
             if dev.find(nodes, prefix=ident):
                 hit = dev.find(nodes, prefix=ident)
                 key = hit.get("AXUniqueId")
@@ -291,6 +294,159 @@ class Runner:
         log(f"  ✔ {sid}  nodes={step.nodes} diff={step.diff_pct}%{flag}")
         return step
 
+    def _collect_longshot_ocr(self, frame_paths: List[str], stitched, out_png: str):
+        """Run OCR across all captured frames and merge text + stitched coordinates."""
+        frame_infos = [ocr.recognize(fp) for fp in frame_paths]
+        ocr_available = any(bool(info) for info in frame_infos)
+
+        seen_text = set()
+        union_lines: List[str] = []
+        for info in frame_infos:
+            if not info:
+                continue
+            for ln in info.get("lines") or []:
+                t = str(ln.get("t") or "")
+                key = t.strip()
+                if key and key not in seen_text:
+                    seen_text.add(key)
+                    union_lines.append(t)
+        full_text = " ".join(union_lines)
+
+        merged_info = None
+        if ocr_available:
+            stitched_w, stitched_h = stitched.image.size
+            orig_h = float(stitched.frame_height or stitched_h)
+            combined_lines = []
+            last_slice_idx = len(stitched.slices) - 1
+            for s_idx, sl in enumerate(stitched.slices):
+                info = frame_infos[sl.frame_index] if sl.frame_index < len(frame_infos) else None
+                if not info:
+                    continue
+                fh = float(info.get("h") or orig_h)
+                if fh <= 0 or stitched_h <= 0:
+                    continue
+                for ln in info.get("lines") or []:
+                    cy_px = float(ln.get("cy", 0.5)) * fh
+                    in_slice = (
+                        sl.src_y_start <= cy_px <= sl.src_y_end
+                        if s_idx == last_slice_idx
+                        else sl.src_y_start <= cy_px < sl.src_y_end
+                    )
+                    if not in_slice:
+                        continue
+                    y_px = float(ln.get("y", 0.0)) * fh
+                    lh_px = float(ln.get("h", 0.0)) * fh
+                    mapped = dict(ln)
+                    mapped["y"] = round(max(0.0, min(1.0, (sl.dst_y_start + (y_px - sl.src_y_start)) / stitched_h)), 4)
+                    mapped["h"] = round(max(0.0, min(1.0, lh_px / stitched_h)), 4)
+                    mapped["cy"] = round(max(0.0, min(1.0, (sl.dst_y_start + (cy_px - sl.src_y_start)) / stitched_h)), 4)
+                    combined_lines.append(mapped)
+            merged_info = {
+                "file": out_png,
+                "w": stitched_w,
+                "h": stitched_h,
+                "lines": combined_lines,
+            }
+        return full_text, merged_info, ocr_available
+
+    def longshot(self, spec: dict) -> Step:
+        """Capture a scrollable screen by swiping down, stitching, and scrolling back to top."""
+        if not stitch.pillow_available():
+            warn(f"Pillow 未安装，longshot {spec['id']} 降级为普通单屏 shot")
+            return self.shot(spec)
+
+        sid = spec["id"]
+        title = spec.get("title") or sid
+        max_scrolls = max(0, int(spec.get("maxScrolls", 8)))
+        scroll_ratio = float(spec.get("scrollRatio", 0.6))
+        wait_s = float(spec.get("wait", 0.8))
+        swipe_duration = float(spec.get("duration", 1.8))
+        png = os.path.join(self.screens, f"{sid}.png")
+
+        step = Step(
+            id=sid,
+            title=title,
+            note=spec.get("note", ""),
+            parent=spec.get("parent"),
+            expect=list(spec.get("expect") or []),
+            expect_absent=list(spec.get("expectAbsent") or []),
+        )
+
+        with tempfile.TemporaryDirectory(prefix="ujshot-long-") as tmpdir:
+            frame0 = os.path.join(tmpdir, "frame-0.png")
+            if not self.grab(frame0):
+                step.ok, step.error = False, "screenshot failed"
+                self.result.failures += 1
+                self.result.steps.append(step)
+                log(f"  ✗ 截图失败 {sid}")
+                return step
+
+            raw, nodes = dev.ax_tree(self.axe, self.udid)
+            step.nodes = len(nodes)
+            if raw is not None:
+                with open(os.path.join(self.trees, f"{sid}.json"), "w", encoding="utf-8") as f:
+                    json.dump(raw, f, ensure_ascii=False)
+
+            w, h = self.size
+            cx = w // 2
+            y_start = int(0.82 * h)
+            y_end = int(max(0.15, 0.82 - scroll_ratio) * h)
+
+            frame_paths = [frame0]
+            scrolls_done = 0
+            try:
+                for i in range(1, max_scrolls + 1):
+                    if not dev.swipe(
+                        self.axe, self.udid, cx, y_start, cx, y_end,
+                        duration=swipe_duration, delta=10,
+                    ):
+                        break
+                    scrolls_done += 1
+                    self.wait(wait_s)
+                    next_path = os.path.join(tmpdir, f"frame-{i}.png")
+                    if not self.grab(next_path):
+                        break
+                    diff = pixel_diff(frame_paths[-1], next_path)
+                    if diff is not None and diff < 0.5:
+                        break
+                    frame_paths.append(next_path)
+            finally:
+                for _ in range(scrolls_done):
+                    dev.swipe(self.axe, self.udid, cx, y_end, cx, y_start, duration=0.6)
+                    self.wait(0.4)
+
+            stitched = stitch.stitch_files(frame_paths, png)
+            step.frames = stitched.frames_used
+
+            if self.prev_png and os.path.exists(self.prev_png):
+                step.diff_pct = pixel_diff(self.prev_png, png)
+            self.prev_png = png
+
+            full_text, merged_info, ocr_available = self._collect_longshot_ocr(frame_paths, stitched, png)
+            if merged_info:
+                with open(os.path.join(self.ocrs, f"{sid}.json"), "w", encoding="utf-8") as f:
+                    json.dump(merged_info, f, ensure_ascii=False)
+            step.text = full_text[:400]
+
+            verdict, _, _ = evaluate_verdict(
+                text=full_text,
+                expect=step.expect,
+                expect_absent=step.expect_absent,
+                diff_pct=step.diff_pct,
+                ocr_available=ocr_available,
+                blank=is_blank(png),
+            )
+
+        step.verdict = verdict
+        step.ok = verdict == "ok"
+        if not step.ok:
+            self.result.failures += 1
+
+        self.result.steps.append(step)
+        flag = "" if step.ok else f"  ⚠ {verdict}"
+        log(f"  ✔ {sid}  longshot({step.frames}) nodes={step.nodes} diff={step.diff_pct}%{flag}")
+        return step
+
     # ------------------------------------------------------------------ 流程
     def run(self) -> RunResult:
         self.restart()
@@ -306,6 +462,9 @@ class Runner:
     # 每个 op 一个方法，加新 op 只改 here + flow.OPS
     def _op_shot(self, spec, label):
         self.shot(spec)
+
+    def _op_longshot(self, spec, label):
+        self.longshot(spec)
 
     def _op_tap(self, spec, label):
         if spec.get("dangerous") or any(w in str(spec.get("label", "")) for w in self.danger):

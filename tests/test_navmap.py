@@ -701,3 +701,239 @@ def test_ia_mode_clusters_root_loose_screens_and_http_mode_param(tmp_path):
         assert all(c["kind"] == "screen" for c in flow_data["root"]["children"])
     finally:
         srv.shutdown()
+
+
+# --------------------------------------------------------------------------- dismiss tap, step.parent, curated map-tree.json
+
+def test_build_tree_dismiss_tap_pops_modal_and_does_not_pop_top_group():
+    flow = {
+        "name": "modal-chain",
+        "startTab": "tab.home",
+        "tabTitles": {"tab.home": "首页"},
+        "steps": [
+            {"op": "shot", "id": "A", "title": "首页-录入"},
+            {"op": "tap", "id": "date"},
+            {"op": "shot", "id": "B", "title": "日期选择"},
+            {"op": "tap", "id": "date.done"},
+            {"op": "tap", "id": "currency"},
+            {"op": "shot", "id": "C", "title": "币种选择"},
+            {"op": "tap", "label": "取消"},
+            {"op": "tap", "id": "BackButton"},
+            # At stack=[root, tab:tab.home, A]; "返回" pops A -> [root, tab:tab.home],
+            # then "dismiss": True must NOT pop past top-group tab:tab.home.
+            {"op": "tap", "label": "返回"},
+            {"op": "tap", "id": "extra.btn", "dismiss": True},
+            {"op": "shot", "id": "D", "title": "首页-另一屏"},
+        ],
+    }
+
+    tree = navmap.build_tree([flow])
+    root_children = _child_map(tree)
+    assert list(root_children.keys()) == ["tab:tab.home"]
+
+    tab_home = root_children["tab:tab.home"]
+    home_children = _child_map(tab_home)
+    assert list(home_children.keys()) == ["A", "D"]
+    assert home_children["D"]["via"] is None
+
+    a_children = _child_map(home_children["A"])
+    assert list(a_children.keys()) == ["B", "C"]
+    assert a_children["B"]["via"] == {"op": "tap", "target": "date"}
+    assert a_children["C"]["via"] == {"op": "tap", "target": "currency"}
+    assert _child_map(a_children["B"]) == {}
+
+
+def test_build_tree_dismiss_tap_variants_without_start_tab():
+    assert navmap._is_dismiss_tap({"op": "tap", "dismiss": True}) is True
+    for sid in ("sheet.done", "modal.CANCEL", "popup.close", "tip.dismiss", "nav.back", "BackButton"):
+        assert navmap._is_dismiss_tap({"op": "tap", "id": sid}) is True
+    for lbl in ("取消", "完成", "关闭", "确定", "返回"):
+        assert navmap._is_dismiss_tap({"op": "tap", "label": lbl}) is True
+        assert navmap._is_dismiss_tap({"op": "tap", "text": lbl}) is True
+    assert navmap._is_dismiss_tap({"op": "tap", "id": "open.detail", "label": "详情"}) is False
+
+    flow = {
+        "name": "dismiss-no-tab",
+        "steps": [
+            {"op": "shot", "id": "root-screen", "title": "根屏"},
+            {"op": "tap", "id": "open.m1"},
+            {"op": "shot", "id": "m1", "title": "弹层1"},
+            {"op": "tap", "text": "关闭"},
+            {"op": "tap", "id": "open.m2"},
+            {"op": "shot", "id": "m2", "title": "弹层2"},
+            {"op": "tap", "id": "m2.cancel"},
+            {"op": "tap", "id": "m2.close"},  # pops root-screen -> [root], next tap at [root] must not crash
+            {"op": "tap", "id": "m2.dismiss"},
+            {"op": "shot", "id": "sibling-root", "title": "同级根屏"},
+        ],
+    }
+    tree = navmap.build_tree([flow])
+    root_children = _child_map(tree)
+    assert list(root_children.keys()) == ["root-screen", "sibling-root"]
+    assert list(_child_map(root_children["root-screen"]).keys()) == ["m1", "m2"]
+
+
+def test_build_tree_explicit_step_parent_pins_node_and_updates_stack():
+    flow = {
+        "name": "pinned",
+        "startTab": "tab.home",
+        "steps": [
+            {"op": "shot", "id": "A", "title": "页面A"},
+            {"op": "tap", "id": "open.B"},
+            {"op": "shot", "id": "B", "title": "页面B"},
+            {"op": "tap", "id": "open.C"},
+            {"op": "shot", "id": "C", "title": "页面C", "parent": "A"},
+            {"op": "tap", "id": "open.D"},
+            {"op": "longshot", "id": "D", "title": "长图D"},
+            {"op": "shot", "id": "E", "title": "顶层E", "parent": "tab:tab.home"},
+            {"op": "shot", "id": "F", "title": "回退F", "parent": "nonexistent"},
+        ],
+    }
+    tree = navmap.build_tree([flow])
+    tab_home = _child_map(tree)["tab:tab.home"]
+    assert list(_child_map(tab_home).keys()) == ["A", "E"]
+    assert list(_child_map(_child_map(tab_home)["E"]).keys()) == ["F"]
+
+    a_children = _child_map(_child_map(tab_home)["A"])
+    assert list(a_children.keys()) == ["B", "C"]
+    assert a_children["C"]["via"] == {"op": "tap", "target": "open.C"}
+    assert list(_child_map(a_children["C"]).keys()) == ["D"]
+    assert _child_map(a_children["C"])["D"]["via"] == {"op": "tap", "target": "open.D"}
+
+
+def test_map_tree_json_ia_mode_flow_fallback_and_unlinked(tmp_path):
+    bdir = tmp_path / "board"
+    (bdir / ".meta" / "flows").mkdir(parents=True)
+    (bdir / ".meta" / "flows" / "nav.json").write_text(json.dumps({
+        "name": "nav",
+        "startTab": "tab.home",
+        "steps": [
+            {"op": "shot", "id": "01-首页-默认态", "title": "首页默认（流程标题）"},
+            {"op": "tap", "id": "scroll.day"},
+            {"op": "shot", "id": "02-首页-跨天滚动", "title": "首页：跨天滚动"},
+            {"op": "tap", "id": "open.modal"},
+            {"op": "shot", "id": "03-弹窗", "title": "弹窗"},
+            {"op": "tap", "id": "modal.done"},
+            {"op": "tap", "id": "open.other"},
+            {"op": "shot", "id": "04-其他", "title": "其他"},
+        ],
+    }), encoding="utf-8")
+
+    # Curated map-tree.json omits title/via on 02-首页-跨天滚动 & omits title on 05-无流程截图
+    (bdir / ".meta" / "map-tree.json").write_text(json.dumps({
+        "children": [
+            {
+                "id": "tab:tab.home",
+                "title": "首页",
+                "kind": "tab",
+                "children": [
+                    {
+                        "id": "cat:home:core",
+                        "title": "核心视图",
+                        "kind": "category",
+                        "children": [
+                            {
+                                "id": "01-首页-默认态",
+                                "title": "首页：默认有数据态",
+                                "children": [
+                                    {"id": "02-首页-跨天滚动"},
+                                ],
+                            },
+                            {"id": "05-无流程截图"},
+                        ],
+                    },
+                ],
+            },
+        ],
+    }, ensure_ascii=False), encoding="utf-8")
+
+    # Round images: 01 same, 02 changed, 05 missing, 03+04 unlinked in map-tree, 99 extra unlinked
+    (bdir / "01-首页-默认态.png").write_bytes(_make_png(100, 200, (10, 10, 10)))
+    (bdir / "02-首页-跨天滚动.png").write_bytes(_make_png(100, 200, (20, 20, 20)))
+    (bdir / "04-其他.png").write_bytes(_make_png(100, 200, (30, 30, 30)))
+    after = bdir / "after" / "100"
+    after.mkdir(parents=True)
+    (after / "01-首页-默认态.png").write_bytes(_make_png(100, 200, (10, 10, 10)))
+    (after / "02-首页-跨天滚动.png").write_bytes(_make_png(100, 200, (80, 90, 100)))
+    (after / "99-新图.png").write_bytes(_make_png(100, 200, (50, 60, 70)))
+
+    ph = navmap.create_placeholder(bdir, parent="cat:home:core", title="待补充空态")
+
+    ia = navmap.build_map_payload(bdir, mode="ia")
+    assert ia["mode"] == "ia"
+    root_kids = _child_map(ia["root"])
+    assert list(root_kids.keys()) == ["tab:tab.home", "unlinked"]
+
+    tab_home = root_kids["tab:tab.home"]
+    assert tab_home["status"] == "group"
+    assert tab_home["summary"] == {"added": 0, "changed": 1, "removed": 0, "same": 1, "missing": 1}
+
+    cat_core = _child_map(tab_home)["cat:home:core"]
+    assert cat_core["kind"] == "category"
+    assert cat_core["status"] == "group"
+    assert cat_core["summary"] == {"added": 0, "changed": 1, "removed": 0, "same": 1, "missing": 1}
+    assert ph["id"] in _child_map(cat_core)
+
+    n01 = _child_map(cat_core)["01-首页-默认态"]
+    assert n01["title"] == "首页：默认有数据态"
+    assert n01["status"] == "same"
+    n02 = _child_map(n01)["02-首页-跨天滚动"]
+    assert n02["title"] == "首页：跨天滚动"
+    assert n02["via"] == {"op": "tap", "target": "scroll.day"}
+    assert n02["status"] == "changed"
+    n05 = _child_map(cat_core)["05-无流程截图"]
+    assert n05["title"] == "05-无流程截图"
+    assert n05["via"] is None
+    assert n05["status"] == "missing"
+
+    unlinked = root_kids["unlinked"]
+    assert unlinked["kind"] == "unlinked"
+    assert unlinked["title"] == "未归入分类"
+    assert unlinked["status"] == "group"
+    assert unlinked["summary"] == {"added": 1, "changed": 0, "removed": 0, "same": 1, "missing": 0}
+    assert set(_child_map(unlinked).keys()) == {"04-其他", "99-新图"}
+
+    # mode="flow" still derives strictly from flows (with dismiss-tap fix: 03 and 04 siblings under 02)
+    flow = navmap.build_map_payload(bdir, mode="flow")
+    assert flow["mode"] == "flow"
+    flow_tab = _child_map(flow["root"])["tab:tab.home"]
+    flow_n02 = _child_map(_child_map(flow_tab)["01-首页-默认态"])["02-首页-跨天滚动"]
+    assert list(_child_map(flow_n02).keys()) == ["03-弹窗", "04-其他"]
+    assert _child_map(flow["root"])["unlinked"]["title"] == "未归入流程"
+
+
+def test_map_tree_json_omits_unlinked_when_all_images_covered_and_sync_copies_map(tmp_path):
+    proj = tmp_path / "proj"
+    flows_dir = proj / "flows"
+    sub_dir = flows_dir / "sub"
+    sub_dir.mkdir(parents=True)
+
+    # 1. map.json in parent.parent (flows/map.json) when flow is in flows/sub/smoke.json
+    map_payload = {
+        "children": [
+            {"id": "01-home", "title": "首页"},
+        ]
+    }
+    (flows_dir / "map.json").write_text(json.dumps(map_payload, ensure_ascii=False), encoding="utf-8")
+    flow_file = sub_dir / "smoke.json"
+    flow_data = {"name": "smoke", "steps": [{"op": "shot", "id": "01-home", "title": "首页"}]}
+    flow_file.write_text(json.dumps(flow_data), encoding="utf-8")
+
+    bdir = tmp_path / "board"
+    bdir.mkdir()
+    (bdir / "01-home.png").write_bytes(_make_png(100, 200, (1, 2, 3)))
+
+    fake_flow = SimpleNamespace(name="smoke", path=str(flow_file), raw=flow_data)
+    navmap.sync_board_meta(str(bdir), flow=fake_flow)
+    assert (bdir / ".meta" / "map-tree.json").is_file()
+    assert json.loads((bdir / ".meta" / "map-tree.json").read_text(encoding="utf-8")) == map_payload
+
+    ia = navmap.build_map_payload(bdir, mode="ia")
+    assert list(_child_map(ia["root"]).keys()) == ["01-home"]
+
+    # 2. map.json directly next to flow.path overrides parent.parent
+    local_map = {"children": [{"id": "01-home", "title": "本地覆盖首页"}]}
+    (sub_dir / "map.json").write_text(json.dumps(local_map, ensure_ascii=False), encoding="utf-8")
+    navmap.sync_board_meta(str(bdir), flow=fake_flow)
+    ia2 = navmap.build_map_payload(bdir, mode="ia")
+    assert _child_map(ia2["root"])["01-home"]["title"] == "本地覆盖首页"

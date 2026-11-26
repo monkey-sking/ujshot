@@ -687,7 +687,7 @@
 
   .popover {
     position: fixed; width: 300px; background: var(--panel); border: 1px solid var(--border-strong);
-    border-radius: 12px; padding: 11px; box-shadow: 0 18px 40px rgba(0,0,0,.68); z-index: 45;
+    border-radius: 12px; padding: 11px; box-shadow: 0 18px 40px rgba(0,0,0,.68); z-index: 80;
   }
   .popover textarea, .card textarea {
     width: 100%; background: var(--bg); color: var(--text); border: 1px solid var(--border);
@@ -700,7 +700,7 @@
     position: fixed; bottom: 16px; left: 50%; transform: translateX(-50%);
     background: #1f2937; color: var(--ai); border: 1px solid rgba(45,212,191,.42);
     padding: 6px 14px; border-radius: 999px; font-size: 12px; opacity: 0; pointer-events: none;
-    transition: opacity .2s; z-index: 50; box-shadow: 0 8px 24px rgba(0,0,0,.45);
+    transition: opacity .2s; z-index: 90; box-shadow: 0 8px 24px rgba(0,0,0,.45);
   }
   .toast.show { opacity: 1; }
 
@@ -1139,6 +1139,7 @@
     border: 1px solid var(--border-strong); box-shadow: 0 28px 72px rgba(0,0,0,.8);
   }
   body.map-modal-open #leftPane { display: none; }
+  body.map-modal-open .right-filter-bar { display: none; }
   body.map-modal-open #mapModalBar { display: flex; }
   @media (prefers-reduced-motion: reduce) {
     .map-node, .map-edge, .map-add-btn { transition: none !important; animation: none !important; }
@@ -2363,12 +2364,13 @@ function resolveStageVersions(img, app) {
     const ov = mapModalOverride;
     const verA = ov.imgA ? resolveMapSideVersion(versions, ov.roundA, ov.labelA, ov.imgA, "a") : null;
     const verB = ov.imgB ? resolveMapSideVersion(versions, ov.roundB, ov.labelB, ov.imgB, "b") : null;
-    const mergedVers = versions.length ? versions : [verA, verB].filter(Boolean);
-    if (verA && verB) {
+    const sameSide = Boolean(verA && verB && (ov.imgA === ov.imgB || (ov.roundA && ov.roundA === ov.roundB)));
+    const mergedVers = versions.length ? versions : (sameSide ? [verB || verA] : [verA, verB]).filter(Boolean);
+    if (verA && verB && !sameSide) {
       return { versions: mergedVers, focus, leftVer: verA, rightVer: verB, missingRightBuild: "", isManual: false, isMapPair: true };
     }
     if (verA || verB) {
-      return { versions: mergedVers, focus, leftVer: verA || verB, rightVer: null, missingRightBuild: "", isManual: false, isMapSingle: true };
+      return { versions: mergedVers, focus, leftVer: verB || verA, rightVer: null, missingRightBuild: "", isManual: false, isMapSingle: true };
     }
     return { versions: [], focus, leftVer: null, rightVer: null, missingRightBuild: "", isManual: false, isMapMissing: true };
   }
@@ -2959,7 +2961,8 @@ function renderCards(sv) {
   const container = document.getElementById("annList");
   container.innerHTML = "";
 
-  if (!showAllScope && currentImage && isScreenUpdated(currentImage, currentAppearance)) {
+  const inModal = Boolean(mapModalOpen);
+  if ((!showAllScope || inModal) && currentImage && isScreenUpdated(currentImage, currentAppearance)) {
     const urow = screenCheckRow(currentImage, currentAppearance) || {};
     const banner = document.createElement("div");
     banner.className = "screen-updated-banner";
@@ -2976,11 +2979,11 @@ function renderCards(sv) {
     container.appendChild(banner);
   }
 
-  const scoped = showAllScope
+  const scoped = (!inModal && showAllScope)
     ? state.annotations.filter(a => appearanceOf(a) === currentAppearance)
     : state.annotations.filter(a => a.image === currentImage && appearanceOf(a) === currentAppearance);
 
-  const items = scoped.filter(matchesFilter);
+  const items = inModal ? scoped : scoped.filter(matchesFilter);
 
   if (items.length === 0) {
     const empty = document.createElement("div");
@@ -4809,13 +4812,23 @@ function showMapHoverPreview(node, anchorEl) {
     const rect = anchorEl.getBoundingClientRect();
     const pw = el.offsetWidth || 414;
     const ph = el.offsetHeight || Math.min(window.innerHeight - 24, 860);
-    const pad = 12;
-    let left = rect.right + 16;
-    if (left + pw > window.innerWidth - pad) {
-      left = rect.left - pw - 16;
+    const pad = 16;
+    const toggleClearance = 76;
+    // Place on the opposite viewport edge from the node so it never covers the right-side
+    // expand/collapse (+N / −) button, hover ＋ button, or immediate child nodes.
+    let left = window.innerWidth - pw - pad;
+    if (rect.right + toggleClearance > left) {
+      left = pad;
+      if (rect.left - pad < left + pw) {
+        // Fallback when node is near center on narrow windows: clear toggle button on whichever side has more room.
+        const spaceRight = window.innerWidth - (rect.right + toggleClearance);
+        const spaceLeft = rect.left - pad;
+        left = spaceRight >= spaceLeft
+          ? Math.min(window.innerWidth - pw - pad, rect.right + toggleClearance)
+          : Math.max(pad, rect.left - pw - 16);
+      }
     }
-    left = Math.max(pad, Math.min(window.innerWidth - pw - pad, left));
-    let top = rect.top + rect.height / 2 - ph / 2;
+    let top = Math.round((window.innerHeight - ph) / 2);
     top = Math.max(pad, Math.min(window.innerHeight - ph - pad, top));
     el.style.left = Math.round(left) + "px";
     el.style.top = Math.round(top) + "px";
@@ -5135,8 +5148,10 @@ function renderMap() {
     addBtn.className = "map-add-btn";
     addBtn.textContent = "＋";
     addBtn.title = "添加待截节点";
+    addBtn.addEventListener("mouseenter", () => hideMapHoverPreview());
     addBtn.onclick = (e) => {
       e.stopPropagation();
+      hideMapHoverPreview();
       openMapPlaceholderDialog({ mode: "create", parentNode: raw });
     };
     card.appendChild(addBtn);
@@ -5153,7 +5168,8 @@ function renderMap() {
         tog.title = "收起子树";
         tog.textContent = "−";
       }
-      tog.onclick = (e) => toggleMapNodeCollapse(raw.id, e);
+      tog.addEventListener("mouseenter", () => hideMapHoverPreview());
+      tog.onclick = (e) => { hideMapHoverPreview(); toggleMapNodeCollapse(raw.id, e); };
       card.appendChild(tog);
     }
 
@@ -5274,7 +5290,7 @@ function openMapNodeCompare(node) {
   delete manualCompare[manualKey(screenName, currentAppearance)];
   closePopover();
 
-  if (node.imgA && node.imgB) {
+  if (node.imgA && node.imgB && node.imgA !== node.imgB && (!mapRoundA || mapRoundA !== mapRoundB)) {
     stageViewMode = lastCompareViewMode || "side";
   } else {
     stageViewMode = "single";

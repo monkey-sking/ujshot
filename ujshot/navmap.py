@@ -48,6 +48,27 @@ def _atomic_write_json(target: Path, payload: Any) -> None:
 
 # --------------------------------------------------------------------------- tree derivation
 
+_DISMISS_ID_SUFFIXES = (".done", ".cancel", ".close", ".dismiss", ".back")
+_DISMISS_LABELS = {"取消", "完成", "关闭", "确定", "返回"}
+_GROUP_KINDS = {"tab", "global", "category", "unlinked"}
+
+
+def _is_dismiss_tap(step: Dict[str, Any]) -> bool:
+    """Return True if *step* represents a modal/sheet/navigation dismiss tap."""
+    if step.get("dismiss") is True:
+        return True
+    sid = step.get("id")
+    if isinstance(sid, str):
+        sid_lower = sid.strip().lower()
+        if sid_lower == "backbutton" or sid_lower.endswith(_DISMISS_ID_SUFFIXES):
+            return True
+    for key in ("label", "text"):
+        val = step.get(key)
+        if isinstance(val, str) and val.strip() in _DISMISS_LABELS:
+            return True
+    return False
+
+
 def _global_target_from_tap(step: Dict[str, Any]) -> Optional[str]:
     for key in ("id", "target", "label"):
         val = step.get(key)
@@ -243,6 +264,8 @@ def _build_tap_target_lookup(
                     if t_id:
                         cur_group = f"tab:{t_id}"
                         last_tap = None
+                    elif _is_dismiss_tap(step):
+                        last_tap = None
                     else:
                         via = _via_from_step(step)
                         last_tap = via["target"] if via and via.get("target") else None
@@ -356,11 +379,12 @@ def build_tree(
                     stack = _stack_to_node(node, nodes_by_id, parent_of, root)
                 else:
                     explicit_parent = step.get("parent")
+                    explicit_parent_id = explicit_parent.strip() if isinstance(explicit_parent, str) else ""
                     top_gid = _top_group_id_of_stack(stack)
                     parent_node = stack[-1]
                     unresolved_prefix = False
-                    if isinstance(explicit_parent, str) and explicit_parent in nodes_by_id:
-                        parent_node = nodes_by_id[explicit_parent]
+                    if explicit_parent_id and explicit_parent_id in nodes_by_id:
+                        parent_node = nodes_by_id[explicit_parent_id]
                     elif len(pending_taps) >= 2:
                         cur_node = parent_node
                         for t_via in pending_taps[:-1]:
@@ -405,6 +429,11 @@ def build_tree(
                     if tab_id:
                         tab_node = _ensure_top_group("tab", tab_id, root, nodes_by_id, parent_of)
                         stack = [root, tab_node]
+                        pending_taps = []
+                        pending_via = None
+                    elif _is_dismiss_tap(step):
+                        if len(stack) > 1 and stack[-1].get("kind") not in ("tab", "global"):
+                            stack.pop()
                         pending_taps = []
                         pending_via = None
                     else:
@@ -1049,7 +1078,7 @@ def _annotate_tree(
     kind = str(node.get("kind") or "screen")
     children = [_annotate_tree(ch, imgs_a, imgs_b, url_prefix) for ch in node.get("children") or []]
 
-    if kind in ("tab", "global", "category", "unlinked"):
+    if kind in _GROUP_KINDS:
         img_a, img_b = _first_descendant_images(children)
         return {
             "id": nid,
@@ -1134,6 +1163,135 @@ def _attach_placeholders(root: Dict[str, Any], placeholders: List[Dict[str, Any]
         target_parent["children"].append(pnode)
 
 
+def load_map_tree(directory: Path) -> Optional[Dict[str, Any]]:
+    """Load an explicit curated IA tree from ``<board>/.meta/map-tree.json`` if valid."""
+    path = directory / ".meta" / "map-tree.json"
+    if not path.is_file():
+        return None
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return None
+    if isinstance(raw, dict) and isinstance(raw.get("children"), list):
+        return raw
+    return None
+
+
+def _build_tree_from_map_spec(
+    spec: Dict[str, Any],
+    app_title: str,
+    flow_nodes: Dict[str, Dict[str, Any]],
+) -> Dict[str, Any]:
+    """Construct a raw navigation tree from ``map-tree.json``, inheriting flow titles/via."""
+
+    def _convert(raw: Any) -> Optional[Dict[str, Any]]:
+        if not isinstance(raw, dict):
+            return None
+        nid = str(raw.get("id") or "").strip()
+        if not nid:
+            return None
+        raw_kind = str(raw.get("kind") or "").strip()
+        kind = raw_kind if raw_kind in _GROUP_KINDS else "screen"
+        flow_match = flow_nodes.get(nid)
+
+        raw_title = raw.get("title")
+        if isinstance(raw_title, str) and raw_title.strip():
+            title = raw_title.strip()
+        elif flow_match and isinstance(flow_match.get("title"), str) and flow_match["title"].strip():
+            title = flow_match["title"].strip()
+        else:
+            title = nid
+
+        if "via" in raw:
+            via = raw.get("via")
+        elif flow_match is not None:
+            via = flow_match.get("via")
+        else:
+            via = None
+
+        children: List[Dict[str, Any]] = []
+        raw_children = raw.get("children")
+        if isinstance(raw_children, list):
+            for ch in raw_children:
+                converted = _convert(ch)
+                if converted is not None:
+                    children.append(converted)
+
+        return {
+            "id": nid,
+            "title": title,
+            "kind": kind,
+            "via": via,
+            "children": children,
+        }
+
+    children: List[Dict[str, Any]] = []
+    for ch in spec.get("children") or []:
+        converted = _convert(ch)
+        if converted is not None:
+            children.append(converted)
+
+    return {
+        "id": "app",
+        "title": app_title or "App",
+        "via": None,
+        "children": children,
+    }
+
+
+def _append_unlinked_group(
+    raw_tree: Dict[str, Any],
+    all_board_images: Dict[str, str],
+    title: str,
+    flow_nodes: Optional[Dict[str, Dict[str, Any]]] = None,
+) -> None:
+    from . import reviewboard as _rb
+
+    raw_nodes: Dict[str, Dict[str, Any]] = {}
+    _collect_nodes_by_id(raw_tree, raw_nodes)
+    referenced_ids = {
+        nid for nid, n in raw_nodes.items()
+        if n.get("kind") == "screen"
+    }
+    unlinked_items = [
+        (stem, fname)
+        for stem, fname in all_board_images.items()
+        if stem not in referenced_ids
+    ]
+    if not unlinked_items:
+        return
+    unlinked_items.sort(key=lambda pair: _rb.natural_key(pair[1]))
+    f_nodes = flow_nodes or {}
+    unlinked_children = [
+        {
+            "id": stem,
+            "title": (
+                f_nodes[stem]["title"]
+                if stem in f_nodes and isinstance(f_nodes[stem].get("title"), str) and f_nodes[stem]["title"].strip()
+                else stem
+            ),
+            "kind": "screen",
+            "via": f_nodes[stem].get("via") if stem in f_nodes else None,
+            "children": [],
+        }
+        for stem, _ in unlinked_items
+    ]
+    existing = next(
+        (ch for ch in raw_tree["children"] if ch.get("id") == "unlinked" and ch.get("kind") == "unlinked"),
+        None,
+    )
+    if existing is not None:
+        existing["children"].extend(unlinked_children)
+    else:
+        raw_tree["children"].append({
+            "id": "unlinked",
+            "title": title,
+            "kind": "unlinked",
+            "via": None,
+            "children": unlinked_children,
+        })
+
+
 def build_map_payload(
     directory: Path,
     a: Optional[str] = None,
@@ -1143,8 +1301,6 @@ def build_map_payload(
     url_prefix: str = "",
     mode: str = "ia",
 ) -> Dict[str, Any]:
-    from . import reviewboard as _rb
-
     resolved_mode = "flow" if mode == "flow" else "ia"
     app_info = load_app_info(directory, fallback_name=board_name or directory.name)
     icon_file = directory / ".meta" / "appicon.png"
@@ -1182,39 +1338,20 @@ def build_map_payload(
     known_images = set(all_board_images.keys())
 
     flows = load_flows(directory)
-    if flows:
+    map_spec = load_map_tree(directory) if resolved_mode == "ia" else None
+
+    if map_spec is not None:
+        flow_nodes: Dict[str, Dict[str, Any]] = {}
+        if flows:
+            flow_tree = build_tree(flows, app_title=app_info["name"], known_images=known_images)
+            _collect_nodes_by_id(flow_tree, flow_nodes)
+        raw_tree = _build_tree_from_map_spec(map_spec, app_title=app_info["name"], flow_nodes=flow_nodes)
+        _append_unlinked_group(raw_tree, all_board_images, title="未归入分类", flow_nodes=flow_nodes)
+    elif flows:
         raw_tree = build_tree(flows, app_title=app_info["name"], known_images=known_images)
-        raw_nodes: Dict[str, Dict[str, Any]] = {}
-        _collect_nodes_by_id(raw_tree, raw_nodes)
-        referenced_ids = {
-            nid for nid, n in raw_nodes.items()
-            if n.get("kind") == "screen"
-        }
-        unlinked_items = [
-            (stem, fname)
-            for stem, fname in all_board_images.items()
-            if stem not in referenced_ids
-        ]
         if resolved_mode == "ia":
             _apply_ia_clustering(raw_tree)
-        if unlinked_items:
-            unlinked_items.sort(key=lambda pair: _rb.natural_key(pair[1]))
-            raw_tree["children"].append({
-                "id": "unlinked",
-                "title": "未归入流程",
-                "kind": "unlinked",
-                "via": None,
-                "children": [
-                    {
-                        "id": stem,
-                        "title": stem,
-                        "kind": "screen",
-                        "via": None,
-                        "children": [],
-                    }
-                    for stem, _ in unlinked_items
-                ],
-            })
+        _append_unlinked_group(raw_tree, all_board_images, title="未归入流程")
     else:
         raw_tree = _flat_tree_from_rounds(rounds, app_title=app_info["name"])
         if resolved_mode == "ia":
@@ -1404,6 +1541,18 @@ def sync_board_meta(
                 shutil.copy2(src_path, dst)
             elif isinstance(getattr(flow, "raw", None), dict):
                 _atomic_write_json(dst, flow.raw)
+        except Exception:
+            pass
+
+        try:
+            src_path = str(getattr(flow, "path", "") or "")
+            if src_path:
+                flow_file = Path(src_path)
+                for map_cand in (flow_file.parent / "map.json", flow_file.parent.parent / "map.json"):
+                    if map_cand.is_file():
+                        meta_dir.mkdir(parents=True, exist_ok=True)
+                        shutil.copy2(map_cand, meta_dir / "map-tree.json")
+                        break
         except Exception:
             pass
 

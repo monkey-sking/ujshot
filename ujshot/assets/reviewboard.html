@@ -3986,7 +3986,7 @@ const MAP_CATEGORY_W = 188;
 const MAP_CATEGORY_H = 46;
 const MAP_NODE_W = 232;
 const MAP_NODE_H = 46;
-const MAP_H_GAP = 104;
+const MAP_H_GAP = 148;
 const MAP_V_GAP = 11;
 const MAP_PAD_X = 48;
 const MAP_PAD_Y = 44;
@@ -5010,7 +5010,7 @@ function renderMap() {
     if (via && (via.target || via.op)) {
       const lbl = document.createElement("div");
       lbl.className = "map-edge-label";
-      lbl.style.left = mx + "px";
+      lbl.style.left = Math.round((px + 22 + cx) / 2) + "px";
       lbl.style.top = ((py + cy) / 2) + "px";
       const txt = via.target || via.op;
       lbl.textContent = txt;

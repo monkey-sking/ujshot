@@ -773,6 +773,31 @@ def test_build_tree_dismiss_tap_variants_without_start_tab():
     assert list(_child_map(root_children["root-screen"]).keys()) == ["m1", "m2"]
 
 
+def test_build_tree_bare_xy_dismiss_makes_peer_menus_siblings():
+    flow = {
+        "name": "menu-peers",
+        "startTab": "tab.home",
+        "steps": [
+            {"op": "shot", "id": "form", "title": "表单"},
+            {"op": "tap", "label": "币种"},
+            {"op": "shot", "id": "m-currency", "title": "币种菜单"},
+            {"op": "tap", "x": 30, "y": 140},  # tap outside to dismiss dropdown
+            {"op": "tap", "id": "form.account.menu"},
+            {"op": "shot", "id": "m-account", "title": "账户菜单"},
+            {"op": "tap", "x": 30, "y": 140},
+            {"op": "tap", "id": "form.location"},
+            {"op": "shot", "id": "m-location", "title": "地点选择"},
+            {"op": "tap", "label": "线上平台"},
+            {"op": "shot", "id": "m-location-online", "title": "地点线上平台"},
+        ],
+    }
+    tree = navmap.build_tree([flow])
+    form_node = _child_map(_child_map(tree)["tab:tab.home"])["form"]
+    form_children = _child_map(form_node)
+    assert list(form_children.keys()) == ["m-currency", "m-account", "m-location"]
+    assert list(_child_map(form_children["m-location"]).keys()) == ["m-location-online"]
+
+
 def test_build_tree_explicit_step_parent_pins_node_and_updates_stack():
     flow = {
         "name": "pinned",

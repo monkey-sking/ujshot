@@ -48,9 +48,19 @@ def _atomic_write_json(target: Path, payload: Any) -> None:
 
 # --------------------------------------------------------------------------- tree derivation
 
-_DISMISS_ID_SUFFIXES = (".done", ".cancel", ".close", ".dismiss", ".back")
+_DISMISS_ID_SUFFIXES = (
+    ".done", ".cancel", ".close", ".dismiss", ".back",
+    "_done", "_cancel", "_close", "_dismiss", ".cancel_edit",
+)
 _DISMISS_LABELS = {"取消", "完成", "关闭", "确定", "返回"}
 _GROUP_KINDS = {"tab", "global", "category", "unlinked"}
+_BARE_XY_RE = re.compile(r"^\d+(?:\.\d+)?,\d+(?:\.\d+)?$")
+
+
+def _is_bare_xy_via(via: Optional[Dict[str, Any]]) -> bool:
+    if not via or via.get("op") != "tap" or via.get("label"):
+        return False
+    return bool(_BARE_XY_RE.match(str(via.get("target") or "")))
 
 
 def _is_dismiss_tap(step: Dict[str, Any]) -> bool:
@@ -381,13 +391,25 @@ def build_tree(
                     explicit_parent = step.get("parent")
                     explicit_parent_id = explicit_parent.strip() if isinstance(explicit_parent, str) else ""
                     top_gid = _top_group_id_of_stack(stack)
+                    # A leading bare-coordinate tap (x, y) followed by a semantic tap before the
+                    # next shot is the standard iOS UI pattern for tapping outside a dropdown/sheet
+                    # to dismiss it before opening a peer control on the parent screen.
+                    eff_taps = list(pending_taps)
+                    while (
+                        len(eff_taps) >= 2
+                        and _is_bare_xy_via(eff_taps[0])
+                        and len(stack) > 1
+                        and stack[-1].get("kind") not in ("tab", "global")
+                    ):
+                        stack.pop()
+                        eff_taps.pop(0)
                     parent_node = stack[-1]
                     unresolved_prefix = False
                     if explicit_parent_id and explicit_parent_id in nodes_by_id:
                         parent_node = nodes_by_id[explicit_parent_id]
-                    elif len(pending_taps) >= 2:
+                    elif len(eff_taps) >= 2:
                         cur_node = parent_node
-                        for t_via in pending_taps[:-1]:
+                        for t_via in eff_taps[:-1]:
                             canon_sid = _resolve_tap(top_gid, t_via)
                             if canon_sid and canon_sid in nodes_by_id:
                                 if (
@@ -400,7 +422,7 @@ def build_tree(
                                 unresolved_prefix = True
                         parent_node = cur_node
 
-                    via_edge = pending_taps[-1] if (pending_via is None or pending_via.get("op") == "tap") and pending_taps else pending_via
+                    via_edge = eff_taps[-1] if (pending_via is None or pending_via.get("op") == "tap") and eff_taps else pending_via
                     node = {
                         "id": sid,
                         "title": title,
@@ -411,8 +433,8 @@ def build_tree(
                     parent_node["children"].append(node)
                     nodes_by_id[sid] = node
                     parent_of[sid] = parent_node["id"]
-                    if unresolved_prefix and len(pending_taps) >= 2:
-                        deferred_stitches.append((node, top_gid, list(pending_taps[:-1])))
+                    if unresolved_prefix and len(eff_taps) >= 2:
+                        deferred_stitches.append((node, top_gid, list(eff_taps[:-1])))
                     stack = _stack_to_node(node, nodes_by_id, parent_of, root)
                 pending_taps = []
                 pending_via = None

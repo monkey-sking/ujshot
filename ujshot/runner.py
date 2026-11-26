@@ -87,6 +87,18 @@ def match_text_rule(rule: str, text: str) -> bool:
     return rule in text
 
 
+def _foreground_app_label(nodes: list) -> Optional[str]:
+    """Return the root Application node's label/title if metadata is present, else None."""
+    for node in nodes or []:
+        if not isinstance(node, dict):
+            continue
+        if node.get("type") == "Application" or node.get("role") == "AXApplication":
+            if "AXLabel" not in node and "AXTitle" not in node:
+                return None
+            return str(node.get("AXLabel") or node.get("AXTitle") or "")
+    return None
+
+
 def evaluate_verdict(
     text: str,
     expect=(),
@@ -134,6 +146,8 @@ class Runner:
                                 device=Device(name="", udid=udid))
         self.prev_png = None
         self.size = dev.display_size(axe, udid)
+        self._expected_app_label: Optional[str] = None
+        self._segment_tap_failed: Optional[str] = None
 
     # ------------------------------------------------------------------ 动作
     def wait(self, seconds: float) -> None:
@@ -167,8 +181,46 @@ class Runner:
                 return True
         return False
 
+    _SYS_ALERT_DENY = frozenset({"不允许", "Don't Allow", "Don’t Allow"})
+    _SYS_ALERT_ALLOW = frozenset({
+        "允许", "Allow", "使用App时允许", "使用 App 时允许",
+        "Allow While Using App", "好", "OK",
+    })
+
+    def _dismiss_system_alert(self, nodes) -> bool:
+        """Auto-accept iOS SpringBoard system permission alerts (e.g. Speech Recognition)."""
+        fg = _foreground_app_label(nodes)
+        if fg is None or fg.strip().lower() not in ("", "springboard"):
+            return False
+        deny_hit = None
+        allow_hit = None
+        for n in nodes or ():
+            if not isinstance(n, dict):
+                continue
+            if n.get("type") not in ("Button", "AXButton"):
+                continue
+            lbl = str(n.get("AXLabel") or n.get("AXTitle") or "").strip()
+            if lbl in self._SYS_ALERT_DENY:
+                deny_hit = n
+            elif lbl in self._SYS_ALERT_ALLOW and allow_hit is None:
+                allow_hit = n
+        if deny_hit is None or allow_hit is None:
+            return False
+        fr = dev.frame_of(allow_hit)
+        if not fr:
+            return False
+        lbl = str(allow_hit.get("AXLabel") or allow_hit.get("AXTitle") or "").strip()
+        log(f"  · 自动允许系统权限弹窗（{lbl}）")
+        dev.tap_point(self.axe, self.udid, fr[0] + fr[2] / 2, fr[1] + fr[3] / 2)
+        self.wait(1.0)
+        return True
+
     def nodes(self):
         _, nodes = dev.ax_tree(self.axe, self.udid)
+        for _ in range(2):
+            if not self._dismiss_system_alert(nodes):
+                break
+            _, nodes = dev.ax_tree(self.axe, self.udid)
         return nodes
 
     def tap(self, spec: dict, wait=2.0):
@@ -221,6 +273,7 @@ class Runner:
         return True
 
     def restart(self) -> bool:
+        self._segment_tap_failed = None
         if not self.bundle:
             warn("没有 bundle id，跳过重启（流程从当前界面继续）")
             return False
@@ -240,6 +293,33 @@ class Runner:
             # 首次启动可能弹系统授权，点掉
             self.tap_ocr("使用App时允许", 1.2) or self.tap_ocr("允许", 1.2)
         return False
+
+    def _check_foreground_app(self, nodes: list) -> Tuple[bool, str]:
+        """Verify the foreground Application node is neither SpringBoard nor another app."""
+        fg = _foreground_app_label(nodes)
+        if fg is None:
+            return False, ""
+        fg_clean = fg.strip()
+        if fg_clean == "" or fg_clean.lower() == "springboard":
+            return True, fg_clean or "SpringBoard"
+        if self._expected_app_label is not None and fg_clean != self._expected_app_label:
+            return True, fg_clean
+        if self._expected_app_label is None:
+            self._expected_app_label = fg_clean
+        return False, fg_clean
+
+    def _apply_guardrails(self, step: Step, verdict: str, nodes: list) -> str:
+        """Apply wrong-app and upstream-tap-failed safety guardrails to a shot verdict."""
+        wrong_app, fg_label = self._check_foreground_app(nodes)
+        if wrong_app:
+            detail = f"前台应用异常: {fg_label}"
+            step.note = f"{step.note}；{detail}" if step.note else detail
+            return "wrong-app"
+        if self._segment_tap_failed:
+            detail = f"前置点击失败: {self._segment_tap_failed}"
+            step.note = f"{step.note}；{detail}" if step.note else detail
+            return "upstream-tap-failed"
+        return verdict
 
     # ------------------------------------------------------------------ 截图
     def shot(self, spec: dict) -> Step:
@@ -263,6 +343,9 @@ class Runner:
         self.prev_png = png
 
         raw, nodes = dev.ax_tree(self.axe, self.udid)
+        if self._dismiss_system_alert(nodes):
+            self.grab(png)
+            raw, nodes = dev.ax_tree(self.axe, self.udid)
         step.nodes = len(nodes)
         if raw is not None:
             with open(os.path.join(self.trees, f"{sid}.json"), "w", encoding="utf-8") as f:
@@ -283,6 +366,7 @@ class Runner:
             ocr_available=bool(info),
             blank=is_blank(png),
         )
+        verdict = self._apply_guardrails(step, verdict, nodes)
 
         step.verdict = verdict
         step.ok = verdict == "ok"
@@ -290,7 +374,11 @@ class Runner:
             self.result.failures += 1
 
         self.result.steps.append(step)
-        flag = "" if step.ok else f"  ⚠ {verdict}"
+        flag = "" if step.ok else (
+            f"  ⚠ {verdict}（{step.note}）"
+            if verdict in ("wrong-app", "upstream-tap-failed") and step.note
+            else f"  ⚠ {verdict}"
+        )
         log(f"  ✔ {sid}  nodes={step.nodes} diff={step.diff_pct}%{flag}")
         return step
 
@@ -436,6 +524,7 @@ class Runner:
                 ocr_available=ocr_available,
                 blank=is_blank(png),
             )
+            verdict = self._apply_guardrails(step, verdict, nodes)
 
         step.verdict = verdict
         step.ok = verdict == "ok"
@@ -443,7 +532,11 @@ class Runner:
             self.result.failures += 1
 
         self.result.steps.append(step)
-        flag = "" if step.ok else f"  ⚠ {verdict}"
+        flag = "" if step.ok else (
+            f"  ⚠ {verdict}（{step.note}）"
+            if verdict in ("wrong-app", "upstream-tap-failed") and step.note
+            else f"  ⚠ {verdict}"
+        )
         log(f"  ✔ {sid}  longshot({step.frames}) nodes={step.nodes} diff={step.diff_pct}%{flag}")
         return step
 
@@ -474,6 +567,16 @@ class Runner:
         target = {k: spec[k] for k in ("id", "label", "x", "y") if k in spec}
         ok, how = self.tap(target, spec.get("wait", 2.0))
         optional = bool(spec.get("optional"))
+        if not ok and not optional:
+            self._segment_tap_failed = label
+        elif ok:
+            sid = str(spec.get("id") or "")
+            if (
+                sid.startswith(("tab.", "global.", "floating."))
+                or bool(spec.get("tab"))
+                or bool(spec.get("global"))
+            ):
+                self._segment_tap_failed = None
         step = Step(id=label, title=f"点击 {label}", ok=ok or optional, how=how,
                     verdict=None if ok else ("optional-missing" if optional else "tap-failed"))
         self.result.steps.append(step)
@@ -525,6 +628,7 @@ class Runner:
             self.result.failures += 1
 
     def _op_launch(self, spec, label):
+        self._segment_tap_failed = None
         if spec.get("args") is not None:
             merged = list(spec["args"])
             for a in getattr(self.flow, "extra_launch_args", []) or []:

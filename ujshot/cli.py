@@ -16,6 +16,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import subprocess
 import sys
 
@@ -53,6 +54,10 @@ def main(argv=None) -> int:
     p_run.add_argument("--dry-run", action="store_true", help="只校验流程与设备，不执行")
     p_run.add_argument("--keep-going", action="store_true",
                        help="有失败也返回 0（默认非 0，供 CI 用）")
+    p_run.add_argument("--isolated", action="store_true",
+                       help="使用独立无头托管模拟器（ujshot · <设备>），跑完自动关机")
+    p_run.add_argument("--keep-booted", action="store_true",
+                       help="配合 --isolated：跑完后保持托管模拟器开机")
     # board bridge
     p_run.add_argument("--board-dir", help="同时把截图灌进评审板目录")
     p_run.add_argument("--board-as-after", action="store_true", help="灌进 <board-dir>/after/")
@@ -113,6 +118,8 @@ def main(argv=None) -> int:
     # ---- devices
     p_dev = sub.add_parser("devices", help="列可用模拟器")
     p_dev.add_argument("--all", action="store_true", help="含未启动的")
+    p_dev.add_argument("--shutdown", action="store_true", help="关闭所有 ujshot 托管模拟器")
+    p_dev.add_argument("--clean", action="store_true", help="关闭并删除所有 ujshot 托管模拟器（不触碰个人模拟器）")
 
     # ---- init
     p_init = sub.add_parser("init", help="在当前目录生成 ujshot.toml + 示例流程")
@@ -129,6 +136,14 @@ def main(argv=None) -> int:
 
     if args.cmd == "devices":
         try:
+            if getattr(args, "shutdown", False) or getattr(args, "clean", False):
+                summary = dev.cleanup_managed_simulators(delete=bool(getattr(args, "clean", False)))
+                if not summary:
+                    print("没有需要处理的 ujshot 托管模拟器")
+                else:
+                    for item in summary:
+                        print(f"{item['udid']}  {item['action']:16s}  {item['name']}")
+                return 0
             rows = dev.list_devices()
         except dev.ToolError as exc:
             print(f"✗ {exc}", file=sys.stderr)
@@ -136,7 +151,8 @@ def main(argv=None) -> int:
         for d in rows:
             if not args.all and d.state != "Booted":
                 continue
-            print(d.line())
+            tag = "  [ujshot]" if dev.is_managed_name(d.name) else ""
+            print(f"{d.line()}{tag}")
         return 0
 
     if args.cmd == "init":
@@ -159,6 +175,50 @@ def main(argv=None) -> int:
 
 # --------------------------------------------------------------------------- run
 
+def _build_sort_key(build: str) -> tuple:
+    if not build:
+        return (0,)
+    parts = re.findall(r"\d+|[A-Za-z]+", str(build))
+    return tuple((1, int(p)) if p.isdigit() else (0, p) for p in parts)
+
+
+def _sync_isolated_app(udid: str, bundle_id: str) -> None:
+    """Ensure `udid` has the newest `.app` from any booted simulator when `--app` is omitted."""
+    if not bundle_id:
+        return
+    target_app = dev.app_bundle_path(udid, bundle_id)
+    target_ver = dev.app_version(udid, bundle_id, target_app) if target_app else {"build": ""}
+    target_build = target_ver.get("build", "")
+
+    candidates: list[tuple[tuple, str, str, str]] = []
+    for d in dev.list_devices():
+        if d.udid == udid or d.state != "Booted":
+            continue
+        other_app = dev.app_bundle_path(d.udid, bundle_id)
+        if not other_app or not os.path.isdir(other_app):
+            continue
+        other_ver = dev.app_version(d.udid, bundle_id, other_app)
+        other_build = other_ver.get("build", "")
+        candidates.append((_build_sort_key(other_build), other_app, other_build, d.name))
+
+    if candidates:
+        candidates.sort(key=lambda item: item[0], reverse=True)
+        best_key, best_app, best_build, best_name = candidates[0]
+        if not target_app:
+            dev.install(udid, best_app)
+            print(f"  已从「{best_name}」自动同步安装 {bundle_id}" + (f" ({best_build})" if best_build else ""))
+            return
+        if best_key > _build_sort_key(target_build):
+            dev.install(udid, best_app)
+            print(f"  检测到更新构建 ({target_build or '?'} → {best_build})，已从「{best_name}」同步安装")
+            return
+
+    if not target_app:
+        raise dev.ToolError(
+            f"托管模拟器中未安装 {bundle_id}，且没有其他已启动模拟器可复制 .app，请传 --app <path/to/App.app>"
+        )
+
+
 def _cmd_run(args) -> int:
     cfg = config.load(args.dir)
     if args.device:
@@ -179,151 +239,176 @@ def _cmd_run(args) -> int:
         print(f"✗ {exc}", file=sys.stderr)
         return 2
 
+    isolated = bool(getattr(args, "isolated", False))
+    keep_booted = bool(getattr(args, "keep_booted", False))
+
     try:
-        udid = dev.resolve_device(cfg.device)
+        if isolated:
+            udid, created = dev.ensure_managed_simulator(cfg.device)
+            device_label = cfg.device if dev.is_managed_name(cfg.device) else f"{dev.MANAGED_SIM_PREFIX}{cfg.device}"
+            if created:
+                print(f"  已创建托管模拟器 {device_label} ({udid[:8]})")
+        else:
+            udid = dev.resolve_device(cfg.device)
+            device_label = cfg.device
         axe = dev.which_axe()
     except dev.ToolError as exc:
         print(f"✗ {exc}", file=sys.stderr)
         return 2
 
-    booted = dev.ensure_booted(udid)
-    if booted:
-        print(f"  已启动模拟器 {cfg.device}")
-
-    if args.dry_run:
-        print(f"✓ 流程 {fl.name}（{len(fl.steps)} 步，{len(fl.shot_ids)} 屏）语法与设备均可用")
-        print(f"  设备 {cfg.device} ({udid[:8]}) · 配置 {cfg.describe()}")
-        return 0
-
     from datetime import datetime
-    stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
-    outdir = args.out and os.path.abspath(args.out) or os.path.join(cfg.out_dir, f"{stamp}-{fl.name}")
-    os.makedirs(outdir, exist_ok=True)
+    serve_args = None
+    page = ""
+    result = None
 
-    print(f"设备 {cfg.device} ({udid[:8]}) · 流程 {fl.name} · 输出 {outdir}")
-    print(f"  {ocr.version_note()}")
-
-    if args.app:
-        try:
-            dev.install(udid, args.app)
-            print(f"  已安装 {args.app}")
-        except dev.ToolError as exc:
-            print(f"✗ {exc}", file=sys.stderr)
-            return 2
-
-    if args.seed:
-        try:
-            _seed(udid, cfg, args.seed, args.seed_to)
-        except dev.ToolError as exc:
-            print(f"✗ {exc}", file=sys.stderr)
-            return 2
-
-    dev.prepare(udid, cfg.appearance)
-    if cfg.appearance == 'light' and '--ui-test-light' not in fl.launch_args:
-        fl.launch_args.append('--ui-test-light')
-    elif cfg.appearance == 'dark' and '--ui-test-dark' not in fl.launch_args:
-        fl.launch_args.append('--ui-test-dark')
-    if args.launch_arg:
-        fl.extra_launch_args = list(args.launch_arg)
-        fl.launch_args = list(fl.launch_args) + [a for a in args.launch_arg if a not in fl.launch_args]
-
-    rn = runner.Runner(axe=axe, udid=udid, flow=fl, outdir=outdir,
-                       bundle=cfg.bundle_id, wait_scale=args.wait_scale,
-                       danger_words=cfg.danger_words or None)
-    if args.no_restart:
-        fl.restart = False
     try:
-        result = rn.run()
+        with dev.device_lock(udid):
+            try:
+                booted = dev.ensure_booted(udid, headless=isolated)
+                if booted:
+                    kind = "无头托管" if isolated else ""
+                    print(f"  已启动{kind}模拟器 {device_label}")
+
+                if args.dry_run:
+                    print(f"✓ 流程 {fl.name}（{len(fl.steps)} 步，{len(fl.shot_ids)} 屏）语法与设备均可用")
+                    print(f"  设备 {device_label} ({udid[:8]}) · 配置 {cfg.describe()}")
+                    return 0
+
+                stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
+                outdir = args.out and os.path.abspath(args.out) or os.path.join(cfg.out_dir, f"{stamp}-{fl.name}")
+                os.makedirs(outdir, exist_ok=True)
+
+                print(f"设备 {device_label} ({udid[:8]}) · 流程 {fl.name} · 输出 {outdir}")
+                print(f"  {ocr.version_note()}")
+
+                if args.app:
+                    dev.install(udid, args.app)
+                    print(f"  已安装 {args.app}")
+                elif isolated:
+                    _sync_isolated_app(udid, cfg.bundle_id)
+
+                if isolated and cfg.bundle_id:
+                    dev.grant_permissions(udid, cfg.bundle_id)
+
+                if args.seed:
+                    _seed(udid, cfg, args.seed, args.seed_to)
+
+                dev.prepare(udid, cfg.appearance)
+                if cfg.appearance == 'light' and '--ui-test-light' not in fl.launch_args:
+                    fl.launch_args.append('--ui-test-light')
+                elif cfg.appearance == 'dark' and '--ui-test-dark' not in fl.launch_args:
+                    fl.launch_args.append('--ui-test-dark')
+                if args.launch_arg:
+                    fl.extra_launch_args = list(args.launch_arg)
+                    fl.launch_args = list(fl.launch_args) + [a for a in args.launch_arg if a not in fl.launch_args]
+
+                rn = runner.Runner(axe=axe, udid=udid, flow=fl, outdir=outdir,
+                                   bundle=cfg.bundle_id, wait_scale=args.wait_scale,
+                                   danger_words=cfg.danger_words or None)
+                if args.no_restart:
+                    fl.restart = False
+                result = rn.run()
+
+                result.device = _device_row(udid, device_label)
+                # 版本以「装上去那份」的 Info.plist 为准：仓库里的数字和模拟器上的包
+                # 完全可能不是一回事（本机改了但没出包），证据上写的必须是后者。
+                version = dev.app_version(udid, cfg.bundle_id, args.app or "")
+                if version["label"]:
+                    print(f"  版本 {version['label']}")
+                else:
+                    print("  版本 未知（读不到 Info.plist，图册里会标「未标版本」）")
+
+                meta = {
+                    "when": datetime.now().strftime("%Y-%m-%d %H:%M"),
+                    "seed": os.path.basename(args.seed) if args.seed else "",
+                    "app": os.path.basename(args.app.rstrip("/")) if args.app else "",
+                    "version": version["label"],
+                    "bundle": cfg.bundle_id,
+                }
+                page = gallery.write(result, flow_note=fl.note, extra_meta={k: v for k, v in meta.items() if v})
+
+                shots = len(result.shots)
+                print(f"\n完成：{shots} 屏（异常 {len(result.anomalies)}），失败步骤 {result.failures}")
+                print(f"图册：{page}")
+
+                if args.board_dir:
+                    bdir = board.prepare(os.path.abspath(args.board_dir))
+                    # 改后图默认按构建号分轮（after/234/）：同一问题修了两次时，
+                    # 第二轮不会把第一轮的截图覆盖掉。--board-round 可显式指定，
+                    # 传 "" / "none" 则退回老布局（直接放 after/ 根目录）。
+                    round_build = ""
+                    if args.board_as_after:
+                        if args.board_round is not None:
+                            round_build = "" if args.board_round in ("", "none") else args.board_round
+                        elif version["build"]:
+                            round_build = version["build"]
+                    placed, seeded = board.copy_shots(
+                        bdir, outdir, result.shots, as_after=args.board_as_after,
+                        baseline_dir=args.board_baseline, before_map=fl.before_map,
+                        round_build=round_build, appearance=cfg.appearance,
+                        force_all=getattr(args, "board_force_all", False))
+                    skipped = getattr(board.copy_shots, "last_skipped", [])
+                    updated = getattr(board.copy_shots, "last_updated", [])
+                    count = board.write_annotations(bdir, result.shots, as_after=args.board_as_after,
+                                                    when=meta["when"], appearance=cfg.appearance,
+                                                    round_build=round_build)
+                    # 版本跟着图一起进板子：不然过两天就没人知道这批是哪个 Build
+                    side = "after" if args.board_as_after else "before"
+                    if version["label"]:
+                        board.write_versions(bdir, side, version["label"], round_build=round_build)
+                        print(f"  版本 → {side}: {version['label']}（写进 versions.json）")
+                    from . import navmap
+                    navmap.sync_board_meta(
+                        bdir,
+                        flow=fl,
+                        udid=udid,
+                        bundle_id=cfg.bundle_id,
+                        app_path=args.app or "",
+                        version=version,
+                    )
+                    print(f"评审板：{bdir}")
+                    app_prefix = "light/" if cfg.appearance == "light" else ""
+                    dest_label = app_prefix or "根目录"
+                    if args.board_as_after:
+                        dest_label = f"after/{app_prefix}{round_build}/" if round_build else f"after/{app_prefix}"
+                    print(f"  放下 {len(placed)} 张（{cfg.appearance}） → {dest_label}")
+                    skipped_bad = getattr(board.copy_shots, "last_skipped_bad", [])
+                    if skipped_bad:
+                        bad_preview = ", ".join(f"{n}({v})" for n, v in skipped_bad[:6])
+                        print(f"  ⚠ 拦截坏图 {len(skipped_bad)} 张（未覆盖板子）：{bad_preview}")
+                    if skipped:
+                        print(f"  跳过未改动界面 {len(skipped)} 张（画面无变化，不重复存图）")
+                    if updated:
+                        print(f"  检测到已通过界面有更新 {len(updated)} 张 → 自动标记「界面有更新」：{', '.join(updated[:6])}")
+                    if seeded:
+                        print(f"  基线图 {len(seeded)} 张 ← {args.board_baseline}")
+                    print(f"  写入 {count} 条自动批注（source=ujshot，重跑覆盖上一轮）")
+                    port = args.serve_port or cfg.board_port
+                    if args.serve:
+                        serve_args = (bdir, cfg.board_script, port, udid)
+                    else:
+                        url = board.known_url(bdir)
+                        if url and board.push_annotations(url, bdir):
+                            print(f"  已刷新已开着的板子：{url}")
+            finally:
+                if isolated and not keep_booted:
+                    dev.shutdown(udid)
     except dev.ToolError as exc:
         print(f"✗ {exc}", file=sys.stderr)
         return 2
 
-    result.device = _device_row(udid, cfg.device)
-    # 版本以「装上去那份」的 Info.plist 为准：仓库里的数字和模拟器上的包
-    # 完全可能不是一回事（本机改了但没出包），证据上写的必须是后者。
-    version = dev.app_version(udid, cfg.bundle_id, args.app or "")
-    if version["label"]:
-        print(f"  版本 {version['label']}")
-    else:
-        print("  版本 未知（读不到 Info.plist，图册里会标「未标版本」）")
+    if serve_args is not None:
+        bdir, board_script, port, udid = serve_args
+        try:
+            url = board.serve(bdir, board_script, port=port, open_browser=True, udid=udid)
+            print(f"  板子：{url}")
+        except RuntimeError as exc:
+            print(f"  ! {exc}", file=sys.stderr)
 
-    meta = {
-        "when": datetime.now().strftime("%Y-%m-%d %H:%M"),
-        "seed": os.path.basename(args.seed) if args.seed else "",
-        "app": os.path.basename(args.app.rstrip("/")) if args.app else "",
-        "version": version["label"],
-        "bundle": cfg.bundle_id,
-    }
-    page = gallery.write(result, flow_note=fl.note, extra_meta={k: v for k, v in meta.items() if v})
-
-    shots = len(result.shots)
-    print(f"\n完成：{shots} 屏（异常 {len(result.anomalies)}），失败步骤 {result.failures}")
-    print(f"图册：{page}")
-
-    if args.board_dir:
-        bdir = board.prepare(os.path.abspath(args.board_dir))
-        # 改后图默认按构建号分轮（after/234/）：同一问题修了两次时，
-        # 第二轮不会把第一轮的截图覆盖掉。--board-round 可显式指定，
-        # 传 "" / "none" 则退回老布局（直接放 after/ 根目录）。
-        round_build = ""
-        if args.board_as_after:
-            if args.board_round is not None:
-                round_build = "" if args.board_round in ("", "none") else args.board_round
-            elif version["build"]:
-                round_build = version["build"]
-        placed, seeded = board.copy_shots(
-            bdir, outdir, result.shots, as_after=args.board_as_after,
-            baseline_dir=args.board_baseline, before_map=fl.before_map,
-            round_build=round_build, appearance=cfg.appearance,
-            force_all=getattr(args, "board_force_all", False))
-        skipped = getattr(board.copy_shots, "last_skipped", [])
-        updated = getattr(board.copy_shots, "last_updated", [])
-        count = board.write_annotations(bdir, result.shots, as_after=args.board_as_after,
-                                        when=meta["when"], appearance=cfg.appearance,
-                                        round_build=round_build)
-        # 版本跟着图一起进板子：不然过两天就没人知道这批是哪个 Build
-        side = "after" if args.board_as_after else "before"
-        if version["label"]:
-            board.write_versions(bdir, side, version["label"], round_build=round_build)
-            print(f"  版本 → {side}: {version['label']}（写进 versions.json）")
-        from . import navmap
-        navmap.sync_board_meta(
-            bdir,
-            flow=fl,
-            udid=udid,
-            bundle_id=cfg.bundle_id,
-            app_path=args.app or "",
-            version=version,
-        )
-        print(f"评审板：{bdir}")
-        app_prefix = "light/" if cfg.appearance == "light" else ""
-        dest_label = app_prefix or "根目录"
-        if args.board_as_after:
-            dest_label = f"after/{app_prefix}{round_build}/" if round_build else f"after/{app_prefix}"
-        print(f"  放下 {len(placed)} 张（{cfg.appearance}） → {dest_label}")
-        if skipped:
-            print(f"  跳过未改动界面 {len(skipped)} 张（画面无变化，不重复存图）")
-        if updated:
-            print(f"  检测到已通过界面有更新 {len(updated)} 张 → 自动标记「界面有更新」：{', '.join(updated[:6])}")
-        if seeded:
-            print(f"  基线图 {len(seeded)} 张 ← {args.board_baseline}")
-        print(f"  写入 {count} 条自动批注（source=ujshot，重跑覆盖上一轮）")
-        port = args.serve_port or cfg.board_port
-        if args.serve:
-            try:
-                url = board.serve(bdir, cfg.board_script, port=port, open_browser=True, udid=udid)
-                print(f"  板子：{url}")
-            except RuntimeError as exc:
-                print(f"  ! {exc}", file=sys.stderr)
-        else:
-            url = board.known_url(bdir)
-            if url and board.push_annotations(url, bdir):
-                print(f"  已刷新已开着的板子：{url}")
-
-    if args.open:
+    if args.open and page:
         subprocess.run(["open", page], check=False)
 
-    if result.ok or args.keep_going:
+    if result and (result.ok or args.keep_going):
         return 0
     return 1
 

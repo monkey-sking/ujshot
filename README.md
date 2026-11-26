@@ -400,6 +400,34 @@ ujshot board --import-url http://127.0.0.1:8765 --into out/board \
 - **OCR 会认错字。** 断言文案要选稳定的短词（两三个字的名词），别断言整句；容错靠
   `check --expect` 一次给多个词。
 
+---
+
+## 专用无头模拟器与生命周期规则
+
+为避免自动化走查抢占你正在使用的个人模拟器（或并发 Agent 任务互相撞车），`ujshot` 支持以 **无头专用模拟器** 模式运行：
+
+```bash
+# 使用专用无头模拟器（ujshot · <设备名>），跑完自动关机
+ujshot run --flow smoke --isolated
+
+# 跑完后保留开机（方便连续多轮调试）
+ujshot run --flow smoke --isolated --keep-booted
+
+# 查看模拟器列表（托管设备会带 [ujshot] 标记）
+ujshot devices --all
+
+# 关闭 / 彻底删除所有 ujshot 托管模拟器（绝不触碰个人模拟器）
+ujshot devices --shutdown
+ujshot devices --clean
+```
+
+四条核心生命周期规则：
+
+1. **命名隔离**：所有由 `ujshot` 创建和管理的模拟器统一以 `ujshot · ` 为前缀（如 `ujshot · iPhone 18 Pro Max`）；`delete_device` 与 `devices --shutdown/--clean` 严格校验前缀，绝不操作任何个人模拟器。
+2. **复用优先与自动同步构建**：`--isolated` 会优先复用同型号已存在的托管模拟器；若未传 `--app` 且托管设备尚未安装目标 App，或本地已有另一台已启动模拟器的构建号更新，会自动拷贝其 `.app` 并安装。
+3. **单设备文件锁（Per-UDID Lock）**：每次 `ujshot run` 均会在 `~/.ujshot/locks/<udid>.lock` 上获取排他 `flock`（默认等待超时 600s），同一台模拟器上的并发任务自动排队，杜绝启动、安装、注入种子或截图冲突。
+4. **无头启动与自动关机**：`--isolated` 仅通过 `xcrun simctl boot` / `bootstatus -b` 无头启动（不弹出 `Simulator.app` 窗口），执行结束后在 `finally` 中自动关机（传入 `--keep-booted` 时保留开机）。
+
 ## 为什么这样设计
 
 来自 2026-11-20 一次真实的 48 屏走查，当时踩到的坑直接决定了现在的形状：

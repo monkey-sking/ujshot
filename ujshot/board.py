@@ -39,6 +39,7 @@ MARK = "ujshot"          # our annotations carry source=<MARK> so re-runs can re
 RELEVANT = ("open", "proposed", "approved", "rejected", "fixed")
 VERSIONS_NAME = "versions.json"
 UNCHANGED_DIFF_THRESHOLD = 0.25   # 忽略顶部状态栏后像素差 < 0.25% 视为画面未发生变化
+BAD_SHOT_VERDICTS = frozenset({"wrong-app", "upstream-tap-failed"})
 
 
 def _log(msg: str) -> None:
@@ -141,7 +142,8 @@ def _has_active_human_issue(annotations: list, image_name: str, appearance: str)
 
 def copy_shots(board_dir: str, outdir: str, shots, as_after=False,
                baseline_dir=None, before_map=None, round_build="",
-               appearance: str = "dark", force_all: bool = False):
+               appearance: str = "dark", force_all: bool = False,
+               allow_bad: bool = False):
     """Copy this run's screenshots into the board layout.
 
     Both sides must share file names or the board cannot pair them, so the name
@@ -178,11 +180,16 @@ def copy_shots(board_dir: str, outdir: str, shots, as_after=False,
         board_dir, appearance=app, as_after=as_after, round_build=round_build
     )
 
-    placed, seeded, skipped_unchanged, marked_updated = [], [], [], []
+    placed, seeded, skipped_unchanged, marked_updated, skipped_bad = [], [], [], [], []
     for s in shots:
-        img_name = f"{s.id}.png"
+        sid = s.get("id") if isinstance(s, dict) else getattr(s, "id", "")
+        verdict = (s.get("verdict") if isinstance(s, dict) else getattr(s, "verdict", "")) or ""
+        img_name = f"{sid}.png"
         src = os.path.join(outdir, "screens", img_name)
         if not os.path.exists(src):
+            continue
+        if not allow_bad and verdict in BAD_SHOT_VERDICTS:
+            skipped_bad.append((img_name, verdict))
             continue
 
         if as_after and round_build and not force_all:
@@ -225,14 +232,14 @@ def copy_shots(board_dir: str, outdir: str, shots, as_after=False,
         shutil.copy(src, os.path.join(dest, img_name))
         placed.append(img_name)
 
-        ax_src = os.path.join(outdir, "trees", f"{s.id}.json")
-        ocr_src = os.path.join(outdir, "ocr", f"{s.id}.json")
+        ax_src = os.path.join(outdir, "trees", f"{sid}.json")
+        ocr_src = os.path.join(outdir, "ocr", f"{sid}.json")
         if os.path.isfile(ax_src) or os.path.isfile(ocr_src):
             meta_dir.mkdir(parents=True, exist_ok=True)
             if os.path.isfile(ax_src):
-                shutil.copy(ax_src, str(meta_dir / f"{s.id}.ax.json"))
+                shutil.copy(ax_src, str(meta_dir / f"{sid}.ax.json"))
             if os.path.isfile(ocr_src):
-                shutil.copy(ocr_src, str(meta_dir / f"{s.id}.ocr.json"))
+                shutil.copy(ocr_src, str(meta_dir / f"{sid}.ocr.json"))
 
     if checks_dirty:
         board_data["screenChecks"] = screen_checks
@@ -247,14 +254,16 @@ def copy_shots(board_dir: str, outdir: str, shots, as_after=False,
         base_dest = os.path.join(board_dir, "light") if is_light else board_dir
         os.makedirs(base_dest, exist_ok=True)
         for s in shots:
-            src_name = mapping.get(s.id, f"{s.id}.png")
+            b_sid = s.get("id") if isinstance(s, dict) else getattr(s, "id", "")
+            src_name = mapping.get(b_sid, f"{b_sid}.png")
             src = os.path.join(baseline_dir, src_name)
-            dst = os.path.join(base_dest, f"{s.id}.png")
+            dst = os.path.join(base_dest, f"{b_sid}.png")
             if os.path.exists(src) and not os.path.exists(dst):
                 shutil.copy(src, dst)
-                seeded.append(f"{s.id}.png ← {src_name}")
+                seeded.append(f"{b_sid}.png ← {src_name}")
     copy_shots.last_skipped = skipped_unchanged  # type: ignore[attr-defined]
     copy_shots.last_updated = marked_updated     # type: ignore[attr-defined]
+    copy_shots.last_skipped_bad = skipped_bad    # type: ignore[attr-defined]
     return placed, seeded
 
 
@@ -304,6 +313,13 @@ def write_annotations(board_dir: str, shots, as_after=False, when: str = "",
                 text += "：与上一屏像素差 < 0.5%，点击可能无反应"
             elif s.verdict == "ocr-unavailable":
                 text += "：OCR 不可用，文字断言未执行（不算通过）"
+            elif s.verdict == "wrong-app":
+                text += "：前台不是目标 App（可能回到桌面或闪退），已跳过板面覆图"
+            elif s.verdict == "upstream-tap-failed":
+                text += "：前置步骤点击失败，当前截图未反映目标页面，已跳过板面覆图"
+            note = getattr(s, "note", "") or ""
+            if note and s.verdict in BAD_SHOT_VERDICTS:
+                text += f"（{note}）"
             text += f"；OCR：{(s.text or '')[:120]}"
             status = "open"
         entry = {

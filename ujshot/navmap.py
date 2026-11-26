@@ -63,8 +63,31 @@ def _is_bare_xy_via(via: Optional[Dict[str, Any]]) -> bool:
     return bool(_BARE_XY_RE.match(str(via.get("target") or "")))
 
 
+def _is_keyboard_dismiss_tap(step: Dict[str, Any]) -> bool:
+    sid = step.get("id")
+    if isinstance(sid, str):
+        sid_lower = sid.strip().lower()
+        if "keyboard" in sid_lower and sid_lower.endswith((".dismiss", ".hide", ".done")):
+            return True
+    return False
+
+
+def _is_overlay_node(node: Dict[str, Any]) -> bool:
+    sid = str(node.get("id") or "")
+    title = str(node.get("title") or "")
+    via = node.get("via") or {}
+    target = str(via.get("target") or "").lower()
+    return (
+        "-弹窗-" in sid
+        or target.endswith((".menu", "_menu"))
+        or title.endswith(("菜单", "下拉", "下拉菜单"))
+    )
+
+
 def _is_dismiss_tap(step: Dict[str, Any]) -> bool:
     """Return True if *step* represents a modal/sheet/navigation dismiss tap."""
+    if _is_keyboard_dismiss_tap(step):
+        return False
     if step.get("dismiss") is True:
         return True
     sid = step.get("id")
@@ -135,12 +158,20 @@ def _infer_group_title(group_node: Dict[str, Any], explicit_titles: Dict[str, st
     counts: Dict[str, int] = {}
     order: List[str] = []
     for ch in children:
-        cand = _child_title_prefix(ch)
-        if not cand:
-            continue
-        if cand not in counts:
-            order.append(cand)
-        counts[cand] = counts.get(cand, 0) + 1
+        cands: List[str] = []
+        c1 = _child_title_prefix(ch)
+        if c1:
+            cands.append(c1)
+        sid = str(ch.get("id") or "").strip()
+        m = re.match(r"^\d+[a-z]?-(.+?)(?:-|$)", sid)
+        if m and m.group(1).strip():
+            c2 = m.group(1).strip()
+            if c2 not in cands:
+                cands.append(c2)
+        for cand in cands:
+            if cand not in counts:
+                order.append(cand)
+            counts[cand] = counts.get(cand, 0) + 1
     if counts:
         return max(order, key=lambda c: counts[c])
     return raw_id
@@ -412,12 +443,14 @@ def build_tree(
                         for t_via in eff_taps[:-1]:
                             canon_sid = _resolve_tap(top_gid, t_via)
                             if canon_sid and canon_sid in nodes_by_id:
+                                cand_node = nodes_by_id[canon_sid]
                                 if (
                                     canon_sid != cur_node["id"]
                                     and canon_sid != sid
+                                    and not _is_overlay_node(cand_node)
                                     and not _is_descendant_or_self(canon_sid, sid, parent_of)
                                 ):
-                                    cur_node = nodes_by_id[canon_sid]
+                                    cur_node = cand_node
                             elif canon_sid:
                                 unresolved_prefix = True
                         parent_node = cur_node
@@ -453,6 +486,9 @@ def build_tree(
                         stack = [root, tab_node]
                         pending_taps = []
                         pending_via = None
+                    elif _is_keyboard_dismiss_tap(step):
+                        # Dismissing the software keyboard keeps the current screen and pending via intact.
+                        pass
                     elif _is_dismiss_tap(step):
                         if len(stack) > 1 and stack[-1].get("kind") not in ("tab", "global"):
                             stack.pop()
@@ -499,6 +535,7 @@ def build_tree(
                 and canon_sid in nodes_by_id
                 and canon_sid != cur_id
                 and canon_sid != nid
+                and not _is_overlay_node(nodes_by_id[canon_sid])
                 and not _is_descendant_or_self(canon_sid, nid, parent_of)
             ):
                 target_node = nodes_by_id[canon_sid]

@@ -9,6 +9,7 @@ No SDK to link, no `@ViewBuilder` macro side effects, no source code edits requi
 - **Declarative JSON walkthroughs & CI gates** (`ujshot run --flow smoke`): 5-step element resolution (`AXUniqueId` → prefix → `AXLabel` → contains → Vision OCR coordinates), `expect` / `expectAbsent` (including `re:` regex rules), dead-tap detection (`no-visible-change`), and non-zero exit codes for CI.
 - **Zero-invasion AX/OCR element inspection**: Automatically archives `.meta/*.ax.json` and `.ocr.json` sidecars; pin or box annotations resolve the target element (`#identifier`, `AXLabel`, enclosing `within` container, and same-row `near` labels) and attach red-box marker screenshots when dispatching to agents.
 - **Multi-round Dark/Light Review Board** (`ujshot-board`): Single daemon hosting multiple boards under `/b/<name>/`, strict dark/light appearance slots, `after/<build>/` per-build preservation, automatic unchanged-screen deduplication, cross-screen regression detection (`↻ updated`), and side-by-side / curtain-slider / single-image views.
+- **Navigation Mind Map** (`🗺 导图`): Dual `🏛 架构` (optional curated `map.json` or auto-clustered IA) and `🔀 路径` (`tap → shot` traversal) views with round-vs-round diff status, hover thumbnail preview, and planned placeholder nodes.
 - **Live Simulator Control & Long-Press Annotate**: Tap, swipe, type, and launch inside the browser; long-press (`480ms` or `Option+Click`) to freeze a crisp frame, inspect the pressed element, and open an annotation right away.
 - **Local AI Agent Dispatch**: Serial per-repo execution queue with live `stream-json` progress & `--resume` session continuation, plus direct `codex queue` hot-session injection via CLI or Web UI.
 
@@ -282,6 +283,8 @@ ujshot-board <board-dir>              # 起服务 / 把这块板登记到已在�
 ujshot-board --list                   # 有哪些板
 ujshot-board <board-dir> --port 8766  # 指定端口
 ```
+
+板子内置 **`🗺 导图`**（`🏛 架构` / `🔀 路径` 双视图）：支持轮次差异对比、悬停缩略图预览与规划占位节点；若流程同目录或上层目录放置可选 `map.json`，`ujshot run --board-dir` 会自动同步到 `<board>/.meta/map-tree.json`（流程层级规范见 [`flows/README.md`](flows/README.md)）。
 
 目录约定（任何遵守同样约定的板子也能接）：
 

@@ -267,6 +267,211 @@ def _top_group_id_of_stack(stack: List[Dict[str, Any]]) -> str:
     return str(stack[0]["id"])
 
 
+_AX_INTERACTIVE_TYPES = {
+    "Button", "RadioButton", "Link", "Cell", "Tab",
+    "StaticText", "Switch", "CheckBox", "PopUpButton", "MenuButton",
+}
+_AX_CONTAINER_TYPES = {
+    "Group", "ScrollArea", "Toolbar", "NavigationBar",
+    "GenericElement", "Other", "CollectionView", "Table",
+}
+_AX_PEER_BAR_TYPES = {"TabGroup", "SegmentedControl", "RadioGroup"}
+_AX_LABEL_MAX_LEN = 40
+
+
+def _ax_round_sort_key(name: str) -> Tuple[int, int, str]:
+    return (0, int(name), "") if re.fullmatch(r"\d+", name) else (1, 0, name)
+
+
+def _clean_ax_str(val: Any) -> str:
+    return val.strip() if isinstance(val, str) else ""
+
+
+def _ax_node_idents(node: Dict[str, Any]) -> Set[str]:
+    out: Set[str] = set()
+    for key in ("AXUniqueId", "AXLabel", "AXTitle", "title"):
+        val = _clean_ax_str(node.get(key))
+        if val:
+            out.add(val)
+    return out
+
+
+def _ax_screen_width(raw: Any) -> float:
+    roots = raw if isinstance(raw, list) else ([raw] if isinstance(raw, dict) else [])
+    for r in roots:
+        if isinstance(r, dict):
+            fr = _device.frame_of(r)
+            if fr and fr[2] > 0:
+                return float(fr[2])
+    return 440.0
+
+
+def _extract_ax_hints_for_shot(
+    raw: Any,
+    shot_id: str,
+    aliases: Dict[str, Set[str]],
+    peer_groups: Dict[str, List[Set[str]]],
+) -> None:
+    screen_width = _ax_screen_width(raw)
+    groups: List[Set[str]] = []
+    for node in _device.flatten(raw):
+        if not isinstance(node, dict):
+            continue
+        ntype = _clean_ax_str(node.get("type"))
+        if ntype in _AX_INTERACTIVE_TYPES:
+            uid = _clean_ax_str(node.get("AXUniqueId"))
+            if uid:
+                for lbl_key in ("AXLabel", "AXTitle", "title"):
+                    lbl = _clean_ax_str(node.get(lbl_key))
+                    if lbl and len(lbl) <= _AX_LABEL_MAX_LEN and lbl != uid:
+                        aliases.setdefault(uid, set()).add(lbl)
+                        aliases.setdefault(lbl, set()).add(uid)
+
+        children = [c for c in (node.get("children") or []) if isinstance(c, dict)]
+        if not children:
+            continue
+
+        radio_count = sum(1 for c in children if c.get("type") == "RadioButton")
+        if ntype in _AX_PEER_BAR_TYPES or radio_count >= 2:
+            pset: Set[str] = set()
+            for c in children:
+                if c.get("type") in ("RadioButton", "Button"):
+                    pset.update(_ax_node_idents(c))
+            if len(pset) >= 2 and pset not in groups:
+                groups.append(pset)
+
+        if ntype in _AX_CONTAINER_TYPES:
+            btn_children = [c for c in children if c.get("type") == "Button"]
+            if 3 <= len(btn_children) <= 8:
+                frames = [_device.frame_of(c) for c in btn_children]
+                if all(fr is not None and fr[2] > 0 and fr[3] > 0 for fr in frames):
+                    ys = [fr[1] for fr in frames]  # type: ignore[index]
+                    ws = [fr[2] for fr in frames]  # type: ignore[index]
+                    hs = [fr[3] for fr in frames]  # type: ignore[index]
+                    if (
+                        max(ys) - min(ys) <= 10.0
+                        and all(h <= 64.0 for h in hs)
+                        and all(w <= 180.0 and w < 0.48 * screen_width for w in ws)
+                    ):
+                        pset = set()
+                        for c in btn_children:
+                            pset.update(_ax_node_idents(c))
+                        if len(pset) >= 2 and pset not in groups:
+                            groups.append(pset)
+
+    if groups:
+        peer_groups[shot_id] = groups
+
+
+def load_ax_hints(directory: Path, appearance: str = "dark") -> Dict[str, Any]:
+    """Load lightweight AX aliases and peer-control groups from ``<board>/.meta/``."""
+    aliases: Dict[str, Set[str]] = {}
+    peer_groups: Dict[str, List[Set[str]]] = {}
+    try:
+        meta_dir = Path(directory) / ".meta"
+        if not meta_dir.is_dir():
+            return {"aliases": aliases, "peer_groups": peer_groups}
+
+        app_mode = "light" if appearance == "light" else "dark"
+        search_dirs: List[Path] = []
+        after_base = (meta_dir / "after" / "light") if app_mode == "light" else (meta_dir / "after")
+        if after_base.is_dir():
+            subdirs = [
+                d for d in after_base.iterdir()
+                if d.is_dir()
+                and not d.name.startswith(".")
+                and (app_mode == "light" or d.name not in ("light", "dark"))
+            ]
+            for sub in reversed(sorted(subdirs, key=lambda d: _ax_round_sort_key(d.name))):
+                search_dirs.append(sub)
+            search_dirs.append(after_base)
+        search_dirs.append(meta_dir / ("light" if app_mode == "light" else "before"))
+        search_dirs.append(meta_dir)
+
+        ax_by_stem: Dict[str, Path] = {}
+        for d in search_dirs:
+            if not d.is_dir():
+                continue
+            try:
+                entries = sorted(d.iterdir(), key=lambda p: p.name)
+            except OSError:
+                continue
+            for p in entries:
+                if not p.is_file() or p.name.startswith(".") or not p.name.endswith(".ax.json"):
+                    continue
+                stem = p.name[:-8]
+                if stem and stem not in ax_by_stem:
+                    ax_by_stem[stem] = p
+
+        try:
+            fallback_files = sorted(meta_dir.rglob("*.ax.json"), key=lambda p: p.as_posix())
+        except OSError:
+            fallback_files = []
+        for p in fallback_files:
+            if not p.is_file() or p.name.startswith("."):
+                continue
+            stem = p.name[:-8]
+            if stem and stem not in ax_by_stem:
+                ax_by_stem[stem] = p
+
+        for stem, ax_path in ax_by_stem.items():
+            try:
+                raw = json.loads(ax_path.read_text(encoding="utf-8"))
+            except (OSError, json.JSONDecodeError, UnicodeDecodeError):
+                continue
+            _extract_ax_hints_for_shot(raw, stem, aliases, peer_groups)
+    except Exception:
+        pass
+    return {"aliases": aliases, "peer_groups": peer_groups}
+
+
+def _via_raw_keys(via: Optional[Dict[str, Any]]) -> Set[str]:
+    if not isinstance(via, dict) or via.get("op") != "tap":
+        return set()
+    keys: Set[str] = set()
+    for field in ("target", "label"):
+        val = str(via.get(field) or "").strip()
+        if val:
+            keys.add(val)
+    return keys
+
+
+def _via_keys(via: Optional[Dict[str, Any]], aliases: Dict[str, Set[str]]) -> Set[str]:
+    raw_keys = _via_raw_keys(via)
+    expanded = set(raw_keys)
+    for k in raw_keys:
+        expanded.update(aliases.get(k, ()))
+    return expanded
+
+
+def _is_ax_peer_switch(
+    cur_node: Dict[str, Any],
+    out_via: Dict[str, Any],
+    ax_hints: Optional[Dict[str, Any]],
+) -> bool:
+    if not ax_hints or not isinstance(cur_node, dict) or not isinstance(out_via, dict):
+        return False
+    if out_via.get("op") != "tap":
+        return False
+    cur_via = cur_node.get("via")
+    if not isinstance(cur_via, dict) or cur_via.get("op") != "tap":
+        return False
+    if cur_via == out_via:
+        return False
+
+    peer_groups = (ax_hints.get("peer_groups") or {}).get(str(cur_node.get("id") or ""))
+    if not peer_groups:
+        return False
+    cur_raw = _via_raw_keys(cur_via)
+    out_raw = _via_raw_keys(out_via)
+    if not cur_raw or not out_raw or not cur_raw.isdisjoint(out_raw):
+        return False
+    aliases = ax_hints.get("aliases") or {}
+    cur_keys = _via_keys(cur_via, aliases)
+    out_keys = _via_keys(out_via, aliases)
+    return any(bool(g & cur_keys) and bool(g & out_keys) for g in peer_groups)
+
+
 def _build_tap_target_lookup(
     flows: List[Dict[str, Any]],
     known_images: Optional[set] = None,
@@ -343,6 +548,7 @@ def build_tree(
     flows: List[Dict[str, Any]],
     app_title: str = "App",
     known_images: Optional[set] = None,
+    ax_hints: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
     """Derive a merged screen navigation tree from one or more flow dicts (two-pass stitching)."""
     root: Dict[str, Any] = {
@@ -355,6 +561,7 @@ def build_tree(
     parent_of: Dict[str, str] = {}
     tab_titles: Dict[str, str] = {}
     global_titles: Dict[str, str] = {}
+    ax_aliases: Dict[str, Set[str]] = (ax_hints or {}).get("aliases") or {}
 
     tap_lookup, global_tap_lookup = _build_tap_target_lookup(flows, known_images=known_images)
     deferred_stitches: List[Tuple[Dict[str, Any], str, List[Dict[str, Any]]]] = []
@@ -362,18 +569,25 @@ def build_tree(
     def _resolve_tap(top_gid: str, t_via: Dict[str, Any]) -> Optional[str]:
         t_target = str(t_via.get("target") or "").strip()
         t_label = str(t_via.get("label") or "").strip()
-        for cand in (t_target, t_label):
-            if not cand:
-                continue
+        cands = [c for c in (t_target, t_label) if c]
+        for cand in cands:
             hit = tap_lookup.get((top_gid, cand))
             if hit:
                 return hit
-        for cand in (t_target, t_label):
-            if not cand:
-                continue
+        for cand in cands:
+            for alias in sorted(ax_aliases.get(cand, ())):
+                hit = tap_lookup.get((top_gid, alias))
+                if hit:
+                    return hit
+        for cand in cands:
             hit = global_tap_lookup.get(cand)
             if hit:
                 return hit
+        for cand in cands:
+            for alias in sorted(ax_aliases.get(cand, ())):
+                hit = global_tap_lookup.get(alias)
+                if hit:
+                    return hit
         return None
 
     for flow in flows:
@@ -438,6 +652,15 @@ def build_tree(
                     unresolved_prefix = False
                     if explicit_parent_id and explicit_parent_id in nodes_by_id:
                         parent_node = nodes_by_id[explicit_parent_id]
+                    elif (
+                        not explicit_parent_id
+                        and len(eff_taps) == 1
+                        and len(stack) > 1
+                        and stack[-1].get("kind") == "screen"
+                        and _is_ax_peer_switch(stack[-1], eff_taps[0], ax_hints)
+                    ):
+                        stack.pop()
+                        parent_node = stack[-1]
                     elif len(eff_taps) >= 2:
                         cur_node = parent_node
                         for t_via in eff_taps[:-1]:
@@ -490,10 +713,40 @@ def build_tree(
                         # Dismissing the software keyboard keeps the current screen and pending via intact.
                         pass
                     elif _is_dismiss_tap(step):
-                        if len(stack) > 1 and stack[-1].get("kind") not in ("tab", "global"):
-                            stack.pop()
-                        pending_taps = []
-                        pending_via = None
+                        if pending_taps:
+                            dismiss_id = str(step.get("id") or "").strip()
+                            dismiss_stem = ""
+                            if dismiss_id:
+                                d_lower = dismiss_id.lower()
+                                for suf in _DISMISS_ID_SUFFIXES:
+                                    if d_lower.endswith(suf):
+                                        dismiss_stem = dismiss_id[: len(dismiss_id) - len(suf)]
+                                        break
+                            cut_idx: Optional[int] = None
+                            if dismiss_stem:
+                                stem_aliases = ax_aliases.get(dismiss_stem, set())
+                                for idx in range(len(pending_taps) - 1, -1, -1):
+                                    t_keys = _via_raw_keys(pending_taps[idx])
+                                    if dismiss_stem in t_keys or bool(t_keys & stem_aliases):
+                                        cut_idx = idx
+                                        break
+                            if cut_idx is None:
+                                top_gid = _top_group_id_of_stack(stack)
+                                for idx in range(len(pending_taps) - 1, -1, -1):
+                                    canon_sid = _resolve_tap(top_gid, pending_taps[idx])
+                                    if canon_sid and canon_sid in nodes_by_id and _is_overlay_node(nodes_by_id[canon_sid]):
+                                        cut_idx = idx
+                                        break
+                            if cut_idx is not None:
+                                pending_taps = pending_taps[:cut_idx]
+                            else:
+                                pending_taps.pop()
+                            pending_via = pending_taps[-1] if pending_taps else None
+                        else:
+                            if len(stack) > 1 and stack[-1].get("kind") not in ("tab", "global"):
+                                stack.pop()
+                            pending_taps = []
+                            pending_via = None
                     else:
                         via = _via_from_step(step)
                         if via:
@@ -1397,17 +1650,18 @@ def build_map_payload(
     known_images = set(all_board_images.keys())
 
     flows = load_flows(directory)
+    ax_hints = load_ax_hints(directory, appearance=appearance) if flows else None
     map_spec = load_map_tree(directory) if resolved_mode == "ia" else None
 
     if map_spec is not None:
         flow_nodes: Dict[str, Dict[str, Any]] = {}
         if flows:
-            flow_tree = build_tree(flows, app_title=app_info["name"], known_images=known_images)
+            flow_tree = build_tree(flows, app_title=app_info["name"], known_images=known_images, ax_hints=ax_hints)
             _collect_nodes_by_id(flow_tree, flow_nodes)
         raw_tree = _build_tree_from_map_spec(map_spec, app_title=app_info["name"], flow_nodes=flow_nodes)
         _append_unlinked_group(raw_tree, all_board_images, title="未归入分类", flow_nodes=flow_nodes)
     elif flows:
-        raw_tree = build_tree(flows, app_title=app_info["name"], known_images=known_images)
+        raw_tree = build_tree(flows, app_title=app_info["name"], known_images=known_images, ax_hints=ax_hints)
         if resolved_mode == "ia":
             _apply_ia_clustering(raw_tree)
         _append_unlinked_group(raw_tree, all_board_images, title="未归入流程")

@@ -962,3 +962,213 @@ def test_map_tree_json_omits_unlinked_when_all_images_covered_and_sync_copies_ma
     navmap.sync_board_meta(str(bdir), flow=fake_flow)
     ia2 = navmap.build_map_payload(bdir, mode="ia")
     assert _child_map(ia2["root"])["01-home"]["title"] == "本地覆盖首页"
+
+
+# --------------------------------------------------------------------------- AX-tree-assisted hierarchy inference
+
+def test_load_ax_hints_round_preference_corrupt_json_and_label_cap(tmp_path):
+    bdir = tmp_path / "board"
+    bdir.mkdir()
+    # Missing .meta returns empty hints without raising
+    empty = navmap.load_ax_hints(bdir)
+    assert empty == {"aliases": {}, "peer_groups": {}}
+
+    # Older round 10, newer round 12, plus corrupt fallback and light round 15
+    r10 = bdir / ".meta" / "after" / "10"
+    r12 = bdir / ".meta" / "after" / "12"
+    r_light = bdir / ".meta" / "after" / "light" / "15"
+    r10.mkdir(parents=True)
+    r12.mkdir(parents=True)
+    r_light.mkdir(parents=True)
+
+    (r10 / "s1.ax.json").write_text(json.dumps([
+        {"type": "Application", "frame": {"x": 0, "y": 0, "width": 440, "height": 956}, "children": [
+            {"type": "Button", "AXUniqueId": "btn.old", "AXLabel": "OldLabel"},
+        ]}
+    ]), encoding="utf-8")
+    (r12 / "s1.ax.json").write_text(json.dumps([
+        {"type": "Application", "frame": {"x": 0, "y": 0, "width": 440, "height": 956}, "children": [
+            {"type": "Button", "AXUniqueId": "btn.new", "AXLabel": "NewLabel"},
+            {"type": "Button", "AXUniqueId": "btn.title", "AXTitle": "TitleOnly"},
+            {"type": "Button", "AXUniqueId": "btn.noisy", "AXLabel": "X" * 41},
+        ]}
+    ]), encoding="utf-8")
+    (r12 / "corrupt.ax.json").write_text("{not valid json", encoding="utf-8")
+    (r_light / "s2.ax.json").write_text(json.dumps([
+        {"type": "Application", "frame": {"x": 0, "y": 0, "width": 440, "height": 956}, "children": [
+            {"type": "Switch", "AXUniqueId": "sw.mode", "AXLabel": "LightSwitch"},
+        ]}
+    ]), encoding="utf-8")
+
+    hints_dark = navmap.load_ax_hints(bdir, appearance="dark")
+    assert "btn.new" in hints_dark["aliases"]
+    assert hints_dark["aliases"]["btn.new"] == {"NewLabel"}
+    assert hints_dark["aliases"]["NewLabel"] == {"btn.new"}
+    assert hints_dark["aliases"]["btn.title"] == {"TitleOnly"}
+    assert "btn.old" not in hints_dark["aliases"]  # round 12 shadowed round 10
+    assert "btn.noisy" not in hints_dark["aliases"]  # > 40 chars capped
+    assert hints_dark["aliases"]["sw.mode"] == {"LightSwitch"}  # fallback from .meta/
+
+    hints_light = navmap.load_ax_hints(bdir, appearance="light")
+    assert hints_light["aliases"]["sw.mode"] == {"LightSwitch"}
+
+
+def test_ax_tabgroup_radiobutton_peer_segments_without_manual_parent(tmp_path):
+    bdir = tmp_path / "board"
+    (bdir / ".meta" / "flows").mkdir(parents=True)
+    ax_dir = bdir / ".meta" / "after" / "10"
+    ax_dir.mkdir(parents=True)
+
+    seg_ax = [
+        {
+            "type": "Application",
+            "frame": {"x": 0, "y": 0, "width": 440, "height": 956},
+            "children": [
+                {
+                    "type": "TabGroup",
+                    "AXUniqueId": "entry.module.picker",
+                    "children": [
+                        {"type": "RadioButton", "AXUniqueId": "seg.expense", "AXLabel": "记账"},
+                        {"type": "RadioButton", "AXUniqueId": "seg.food", "AXLabel": "饮食"},
+                        {"type": "RadioButton", "AXUniqueId": "seg.todo", "AXLabel": "待办"},
+                        {"type": "RadioButton", "AXUniqueId": "seg.storage", "AXLabel": "收纳"},
+                    ],
+                }
+            ],
+        }
+    ]
+    for sid in ("form", "s1", "s2", "s3"):
+        (ax_dir / f"{sid}.ax.json").write_text(json.dumps(seg_ax, ensure_ascii=False), encoding="utf-8")
+
+    flow = {
+        "name": "manual",
+        "startTab": "tab.home",
+        "steps": [
+            {"op": "shot", "id": "form", "title": "手动录入 · 记账"},
+            {"op": "tap", "label": "饮食"},
+            {"op": "shot", "id": "s1", "title": "手动录入 · 饮食"},
+            {"op": "tap", "label": "待办"},
+            {"op": "shot", "id": "s2", "title": "手动录入 · 待办"},
+            {"op": "tap", "label": "收纳"},
+            {"op": "shot", "id": "s3", "title": "手动录入 · 收纳"},
+        ],
+    }
+    (bdir / ".meta" / "flows" / "manual.json").write_text(json.dumps(flow, ensure_ascii=False), encoding="utf-8")
+
+    payload = navmap.build_map_payload(bdir, mode="flow")
+    tab_home = _child_map(payload["root"])["tab:tab.home"]
+    form_node = _child_map(tab_home)["form"]
+    assert list(_child_map(form_node).keys()) == ["s1", "s2", "s3"]
+    assert _child_map(form_node)["s1"]["via"] == {"op": "tap", "target": "饮食"}
+    assert _child_map(form_node)["s2"]["via"] == {"op": "tap", "target": "待办"}
+    assert _child_map(form_node)["s3"]["via"] == {"op": "tap", "target": "收纳"}
+
+
+def test_ax_custom_pill_bar_peer_segments_and_full_width_row_drilldown(tmp_path):
+    bdir = tmp_path / "board"
+    (bdir / ".meta" / "flows").mkdir(parents=True)
+    ax_dir = bdir / ".meta"
+    ax_dir.mkdir(parents=True, exist_ok=True)
+
+    def _screen_ax():
+        return [
+            {
+                "type": "Application",
+                "frame": {"x": 0, "y": 0, "width": 440, "height": 956},
+                "children": [
+                    {
+                        "type": "Group",
+                        "frame": {"x": 16, "y": 120, "width": 320, "height": 44},
+                        "children": [
+                            {"type": "Button", "AXUniqueId": "pill.all", "AXLabel": "All", "frame": {"x": 16, "y": 120, "width": 60, "height": 44}},
+                            {"type": "Button", "AXUniqueId": "pill.t1", "AXLabel": "tab1", "frame": {"x": 82, "y": 122, "width": 70, "height": 44}},
+                            {"type": "Button", "AXUniqueId": "pill.t2", "AXLabel": "tab2", "frame": {"x": 158, "y": 120, "width": 70, "height": 44}},
+                            {"type": "Button", "AXUniqueId": "pill.t3", "AXLabel": "tab3", "frame": {"x": 234, "y": 124, "width": 70, "height": 44}},
+                        ],
+                    },
+                    {
+                        "type": "Group",
+                        "frame": {"x": 16, "y": 200, "width": 408, "height": 300},
+                        "children": [
+                            {"type": "Button", "AXUniqueId": "row.1", "AXLabel": "Row 1", "frame": {"x": 16, "y": 200, "width": 400, "height": 52}},
+                            {"type": "Button", "AXUniqueId": "row.2", "AXLabel": "Row 2", "frame": {"x": 16, "y": 260, "width": 400, "height": 52}},
+                            {"type": "Button", "AXUniqueId": "row.3", "AXLabel": "Row 3", "frame": {"x": 16, "y": 320, "width": 400, "height": 52}},
+                        ],
+                    },
+                ],
+            }
+        ]
+
+    for sid in ("all", "s1", "s2", "s3", "s3_detail"):
+        (ax_dir / f"{sid}.ax.json").write_text(json.dumps(_screen_ax()), encoding="utf-8")
+
+    flow = {
+        "name": "pills",
+        "startTab": "tab.records",
+        "steps": [
+            {"op": "shot", "id": "all", "title": "All"},
+            {"op": "tap", "label": "tab1"},
+            {"op": "shot", "id": "s1", "title": "Tab 1"},
+            {"op": "tap", "label": "tab2"},
+            {"op": "shot", "id": "s2", "title": "Tab 2"},
+            {"op": "tap", "label": "tab3"},
+            {"op": "shot", "id": "s3", "title": "Tab 3"},
+            {"op": "tap", "id": "row.1"},
+            {"op": "shot", "id": "s3_detail", "title": "Row Detail"},
+        ],
+    }
+    (bdir / ".meta" / "flows" / "pills.json").write_text(json.dumps(flow), encoding="utf-8")
+
+    payload = navmap.build_map_payload(bdir, mode="flow")
+    tab_rec = _child_map(payload["root"])["tab:tab.records"]
+    all_node = _child_map(tab_rec)["all"]
+    all_kids = _child_map(all_node)
+    assert list(all_kids.keys()) == ["s1", "s2", "s3"]
+    assert list(_child_map(all_kids["s3"]).keys()) == ["s3_detail"]
+
+
+def test_ax_id_label_alias_bridge_and_dismiss_pending(tmp_path):
+    bdir = tmp_path / "board"
+    (bdir / ".meta" / "flows").mkdir(parents=True)
+    ax_dir = bdir / ".meta" / "after" / "5"
+    ax_dir.mkdir(parents=True)
+
+    (ax_dir / "settings.ax.json").write_text(json.dumps([
+        {
+            "type": "Application",
+            "frame": {"x": 0, "y": 0, "width": 440, "height": 956},
+            "children": [
+                {"type": "Button", "AXUniqueId": "row.currency", "AXLabel": "Currency"},
+            ],
+        }
+    ]), encoding="utf-8")
+
+    flow1 = {
+        "name": "f1",
+        "startTab": "tab.settings",
+        "steps": [
+            {"op": "shot", "id": "settings", "title": "Settings"},
+            {"op": "tap", "label": "Currency"},
+            {"op": "shot", "id": "currency", "title": "Currency"},
+        ],
+    }
+    flow2 = {
+        "name": "f2",
+        "startTab": "tab.settings",
+        "steps": [
+            {"op": "tap", "id": "row.currency"},
+            {"op": "tap", "id": "add.currency"},
+            {"op": "tap", "id": "add.currency.USD"},
+            {"op": "tap", "id": "add.currency.cancel", "optional": True},
+            {"op": "tap", "id": "edit.rate"},
+            {"op": "shot", "id": "rate", "title": "Edit Rate"},
+        ],
+    }
+    (bdir / ".meta" / "flows" / "f1.json").write_text(json.dumps(flow1), encoding="utf-8")
+    (bdir / ".meta" / "flows" / "f2.json").write_text(json.dumps(flow2), encoding="utf-8")
+
+    payload = navmap.build_map_payload(bdir, mode="flow")
+    tab_settings = _child_map(payload["root"])["tab:tab.settings"]
+    currency_node = _child_map(_child_map(tab_settings)["settings"])["currency"]
+    assert list(_child_map(currency_node).keys()) == ["rate"]
+    assert _child_map(currency_node)["rate"]["via"] == {"op": "tap", "target": "edit.rate"}

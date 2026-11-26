@@ -167,7 +167,7 @@ def validate(data: Dict[str, Any], path: str = "", shot_id_style: str = "") -> N
 def new_flow_template(name: str) -> Dict[str, Any]:
     return {
         "name": name,
-        "note": "写清这条流程要证明什么；note 会显示在图册里",
+        "note": "写清这条流程要证明什么；会显示在图册与导图里（层级与 map.json 约定见 flows/README.md）",
         "startTab": "tab.home",
         "steps": [
             {"op": "shot", "id": "01-首页-默认态", "title": "首页默认态", "note": "第一屏"},

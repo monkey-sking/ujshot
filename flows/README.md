@@ -45,3 +45,42 @@
 ```bash
 ujshot init --name my-flow
 ```
+
+---
+
+## 导图视图（Mind Map）与层级规范
+
+`ujshot-board` 的 **`🗺 导图`** 会基于流程与截图自动构建页面树，适用于任意 iOS 项目，提供两种视图：
+
+- **`🏛 架构`（信息架构）**：存在可选 `map.json` 时按手工声明的分组展示；未提供时自动按 Tab / 全局入口 / 主题聚类。
+- **`🔀 路径`（跳转链路）**：严格按流程里的 `tap → shot` / `longshot` 链路推导页面父子关系。
+
+### 让任意项目的流程自动长出干净层级
+
+- **顶层 Tab**：在流程顶层设 `"startTab": "tab.home"`；切 Tab 时使用 `tab.*` 作为 `id`，或在 `tap` 步骤加 `"tab": true`。
+- **全局悬浮入口**：使用 `global.*` / `floating.*` 作为 `id`，或在 `tap` 步骤加 `"global": true`。
+- **关闭弹窗 / Sheet**：优先用 `{"op": "back"}`、标准关闭文案（`取消` / `完成` / `关闭`）、`*.done` / `*.cancel` / `*.close` id、`"dismiss": true`，或用纯坐标点击 `{"op": "tap", "x": ..., "y": ...}` 点空白处关闭。
+- **自定义控件兜底固定父节点**：遇到非标准转场或无法靠点击推回上一层时，在任意 `shot` / `longshot` 步骤直接指定 `"parent": "<shot-id>"`。
+- **AX 辅助自动识别**：归档的 `.ax.json` 旁路文件会自动辅助推断分段控件（Segmented Control / 横向子 Tab 栏）及 `AXUniqueId ↔ AXLabel` 别名映射，无需额外手写标注。
+
+### 可选手工架构树（`map.json`）
+
+把 `map.json` 放在流程文件同目录或上一级目录（如 `flows/map.json`），运行 `ujshot run --board-dir` 时会自动同步为 `<board>/.meta/map-tree.json`；屏幕节点的 `title` 与 `via` 未填写时会自动继承流程里的定义：
+
+```json
+{
+  "children": [
+    {
+      "id": "tab:home",
+      "kind": "tab",
+      "title": "首页",
+      "children": [
+        { "id": "01-首页-默认态" },
+        { "id": "cat:settings", "kind": "category", "title": "设置", "children": [
+          { "id": "02-设置-主页" }
+        ]}
+      ]
+    }
+  ]
+}
+```

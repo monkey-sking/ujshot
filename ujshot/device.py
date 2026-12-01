@@ -477,6 +477,11 @@ def app_container(udid: str, bundle: str) -> str:
     return r.stdout.strip()
 
 
+def app_data_container(udid: str, bundle: str) -> str:
+    """Return the simulator app's data container directory path."""
+    return app_container(udid, bundle)
+
+
 def app_version(udid: str, bundle: str, app_path: str = "") -> dict:
     """Read the version the *installed* app reports, not the repo's config.
 

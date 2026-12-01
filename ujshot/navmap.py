@@ -515,7 +515,7 @@ def _build_tap_target_lookup(
                     else:
                         via = _via_from_step(step)
                         last_tap = via["target"] if via and via.get("target") else None
-            elif op in ("wait", "ensure"):
+            elif op in ("wait", "wait_semantic", "ensure"):
                 pass
             elif op in ("restart", "launch"):
                 cur_group = f"tab:{start_tab}" if start_tab else "app"
@@ -770,6 +770,9 @@ def build_tree(
                     stack = [root]
                 pending_taps = []
                 pending_via = None
+
+            elif op == "wait_semantic":
+                pass
 
             else:
                 # Other ops (type, wait, expect, ensure, clipboard, key, bare longshot) keep current.

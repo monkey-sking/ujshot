@@ -302,9 +302,18 @@ def _cmd_run(args) -> int:
                     fl.extra_launch_args = list(args.launch_arg)
                     fl.launch_args = list(fl.launch_args) + [a for a in args.launch_arg if a not in fl.launch_args]
 
-                rn = runner.Runner(axe=axe, udid=udid, flow=fl, outdir=outdir,
-                                   bundle=cfg.bundle_id, wait_scale=args.wait_scale,
-                                   danger_words=cfg.danger_words or None)
+                runner_kwargs = dict(
+                    axe=axe,
+                    udid=udid,
+                    flow=fl,
+                    outdir=outdir,
+                    bundle=cfg.bundle_id,
+                    wait_scale=args.wait_scale,
+                    danger_words=cfg.danger_words or None,
+                )
+                if cfg.semantic_snapshot_path:
+                    runner_kwargs["semantic_snapshot_path"] = cfg.semantic_snapshot_path
+                rn = runner.Runner(**runner_kwargs)
                 if args.no_restart:
                     fl.restart = False
                 result = rn.run()
@@ -617,6 +626,8 @@ CONFIG_TEMPLATE = """# ujshot config — 放在仓库根目录，ujshot 会从�
 bundle_id = "{bundle}"
 # 种子数据写进 App 容器的哪个文件（相对 data container）；不用种子就留空
 state_path = ""
+# 可选：语义快照文件在 App 容器内的相对路径（如 "Documents/MyApp/semantic-snapshot.json"）
+semantic_snapshot_path = ""
 
 [device]
 name = "iPhone 18 Pro Max"

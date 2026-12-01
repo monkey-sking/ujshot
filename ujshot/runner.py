@@ -124,10 +124,134 @@ def evaluate_verdict(
     return "ok", [], []
 
 
+# --------------------------------------------------------------------------- 语义快照
+
+
+def _flatten_semantic_nodes(raw_nodes) -> List[dict]:
+    """Flatten a list of semantic snapshot nodes (supporting optional nested `children`)."""
+    out: List[dict] = []
+
+    def _walk(items) -> None:
+        for item in items:
+            if not isinstance(item, dict):
+                continue
+            out.append(item)
+            children = item.get("children")
+            if isinstance(children, list):
+                _walk(children)
+
+    _walk(raw_nodes)
+    return out
+
+
+def read_semantic_snapshot(path: str) -> Optional[List[dict]]:
+    """Read a semantic snapshot JSON file; return None on missing/partial/invalid JSON."""
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            data = json.load(f)
+    except (OSError, ValueError):
+        return None
+    if isinstance(data, list):
+        return _flatten_semantic_nodes(data)
+    if isinstance(data, dict) and isinstance(data.get("nodes"), list):
+        return _flatten_semantic_nodes(data["nodes"])
+    return None
+
+
+def _node_is_visible(node: dict) -> bool:
+    vis = node.get("isVisible") if "isVisible" in node else node.get("is_visible")
+    return vis is not False
+
+
+def _node_is_enabled(node: dict) -> Optional[bool]:
+    if "isEnabled" in node:
+        val = node["isEnabled"]
+    elif "is_enabled" in node:
+        val = node["is_enabled"]
+    else:
+        return True
+    return val if isinstance(val, bool) else None
+
+
+def match_semantic_node(node: dict, predicate: dict) -> bool:
+    """Return True iff `node` satisfies every specified field in `predicate`."""
+    if not isinstance(node, dict):
+        return False
+
+    if not predicate.get("include_hidden", False) and not _node_is_visible(node):
+        return False
+
+    if predicate.get("ref") is not None and node.get("ref") != predicate["ref"]:
+        return False
+
+    if predicate.get("component") is not None and node.get("component") != predicate["component"]:
+        return False
+
+    if predicate.get("label") is not None and node.get("label") != predicate["label"]:
+        return False
+
+    if predicate.get("label_contains") is not None:
+        node_label = node.get("label")
+        if not isinstance(node_label, str) or predicate["label_contains"] not in node_label:
+            return False
+
+    if predicate.get("value") is not None:
+        pred_val = predicate["value"]
+        node_val = node.get("value")
+        if node_val is None:
+            return False
+        if isinstance(pred_val, bool) or isinstance(node_val, bool):
+            if type(node_val) is not type(pred_val) or node_val != pred_val:
+                return False
+        elif node_val != pred_val and str(node_val) != str(pred_val):
+            return False
+
+    if predicate.get("action") is not None:
+        actions = node.get("actions")
+        if not isinstance(actions, list) or predicate["action"] not in actions:
+            return False
+
+    if predicate.get("is_enabled") is not None:
+        if _node_is_enabled(node) is not bool(predicate["is_enabled"]):
+            return False
+
+    return True
+
+
+def format_semantic_predicate(predicate: dict) -> str:
+    keys = ("ref", "component", "label", "label_contains", "value", "action", "is_enabled", "absent", "include_hidden")
+    parts = [f"{k}={predicate[k]!r}" for k in keys if predicate.get(k) is not None]
+    return ", ".join(parts) or "(empty)"
+
+
+def summarize_semantic_refs(
+    nodes: Optional[List[dict]],
+    include_hidden: bool = False,
+    limit: int = 20,
+) -> str:
+    if nodes is None:
+        return "(snapshot unreadable)"
+    refs: List[str] = []
+    seen = set()
+    for n in nodes:
+        if not include_hidden and not _node_is_visible(n):
+            continue
+        key = str(n.get("ref") or n.get("component") or "").strip()
+        if not key or key in seen:
+            continue
+        seen.add(key)
+        refs.append(key)
+    if not refs:
+        return "(none)"
+    shown = refs[:limit]
+    extra = f" (+{len(refs) - limit} more)" if len(refs) > limit else ""
+    return ", ".join(shown) + extra
+
+
 class Runner:
     def __init__(self, axe: str, udid: str, flow: Flow, outdir: str,
                  bundle: str = "", wait_scale: float = 1.0,
-                 danger_words=None):
+                 danger_words=None, semantic_snapshot_path: str = ""):
         self.axe = axe
         self.udid = udid
         self.flow = flow
@@ -135,6 +259,8 @@ class Runner:
         self.bundle = bundle
         self.scale = max(0.2, float(wait_scale))
         self.danger = tuple(danger_words or DEFAULT_DANGER)
+        self.semantic_snapshot_path = (semantic_snapshot_path or "").strip()
+        self._app_data_container: Optional[str] = None
 
         self.screens = os.path.join(outdir, "screens")
         self.trees = os.path.join(outdir, "trees")
@@ -153,6 +279,102 @@ class Runner:
     def wait(self, seconds: float) -> None:
         time.sleep(seconds * self.scale)
 
+    def _resolve_semantic_snapshot_path(self) -> Optional[str]:
+        if not self.semantic_snapshot_path:
+            return None
+        if os.path.isabs(self.semantic_snapshot_path):
+            return self.semantic_snapshot_path
+        if not self.bundle:
+            return None
+        if self._app_data_container and not os.path.isdir(self._app_data_container):
+            self._app_data_container = None
+        if not self._app_data_container:
+            try:
+                container = dev.app_data_container(self.udid, self.bundle)
+            except Exception:
+                return None
+            if container:
+                self._app_data_container = container
+        if not self._app_data_container:
+            return None
+        return os.path.join(self._app_data_container, self.semantic_snapshot_path.lstrip("/"))
+
+    def wait_semantic(
+        self,
+        predicate: dict,
+        timeout: Optional[float] = None,
+        poll_interval: Optional[float] = None,
+        fallback_wait: Optional[float] = None,
+    ) -> Tuple[bool, str]:
+        """Poll the app's semantic snapshot until `predicate` matches (or times out).
+
+        When `semantic_snapshot_path` is not configured, falls back cleanly to
+        `fallback_wait` (or no-op) so non-semantic apps never break.
+        """
+        eff_fallback = fallback_wait if fallback_wait is not None else predicate.get("fallback_wait")
+        if not self.semantic_snapshot_path:
+            if eff_fallback is not None and float(eff_fallback) > 0:
+                self.wait(float(eff_fallback))
+                return True, f"fallback-wait:{float(eff_fallback):.2f}s"
+            return True, "fallback-noop"
+
+        raw_timeout = timeout if timeout is not None else predicate.get("timeout", 6.0)
+        eff_timeout = max(0.0, float(raw_timeout)) * self.scale
+        raw_poll = poll_interval if poll_interval is not None else predicate.get("poll_interval", 0.1)
+        eff_poll = max(0.01, float(raw_poll))
+        absent = bool(predicate.get("absent", False))
+        include_hidden = bool(predicate.get("include_hidden", False))
+
+        start = time.monotonic()
+        deadline = start + eff_timeout
+        last_nodes: Optional[List[dict]] = None
+        last_path: Optional[str] = None
+
+        while True:
+            path = self._resolve_semantic_snapshot_path()
+            if path:
+                last_path = path
+                nodes = read_semantic_snapshot(path)
+                if nodes is not None:
+                    last_nodes = nodes
+                    matched = [n for n in nodes if match_semantic_node(n, predicate)]
+                    if absent:
+                        if not matched:
+                            return True, f"semantic:absent({time.monotonic() - start:.2f}s)"
+                    elif matched:
+                        hit = matched[0].get("ref") or matched[0].get("component") or "node"
+                        return True, f"semantic:{hit}({time.monotonic() - start:.2f}s)"
+            now = time.monotonic()
+            if now >= deadline:
+                break
+            time.sleep(min(eff_poll, max(0.0, deadline - now)))
+
+        pred_desc = format_semantic_predicate(predicate)
+        if last_nodes is None:
+            loc = last_path or self.semantic_snapshot_path
+            diag = f"semantic-timeout ({eff_timeout:.2f}s) for [{pred_desc}]; snapshot unreadable at {loc}"
+        else:
+            avail = summarize_semantic_refs(last_nodes, include_hidden=include_hidden)
+            diag = f"semantic-timeout ({eff_timeout:.2f}s) for [{pred_desc}]; available refs: {avail}"
+        warn(diag)
+        return False, diag
+
+    def _apply_wait_for(
+        self,
+        wait_for: dict,
+        label: str,
+        optional: bool = False,
+    ) -> Tuple[bool, str, Optional[str]]:
+        ok, detail = self.wait_semantic(wait_for)
+        is_opt = bool(wait_for.get("optional")) or optional
+        if ok:
+            return True, detail, None
+        if is_opt:
+            log(f"  · wait_for 超时（可选） {label} ({detail})")
+            return True, detail, "optional-timeout"
+        log(f"  ✗ wait_for 超时 {label} ({detail})")
+        return False, detail, "semantic-timeout"
+
     def probe_png(self) -> str:
         """Probe shots go to the temp dir so they never pollute the evidence."""
         return os.path.join(os.environ.get("TMPDIR", "/tmp"), f"ujshot-probe-{self.udid[:8]}.png")
@@ -168,7 +390,10 @@ class Runner:
         return ocr.text_of(self.screen_info())
 
     def tap_point(self, x, y, wait=1.4) -> None:
-        dev.tap_point(self.axe, self.udid, x, y)
+        if wait < 0.5:
+            dev.tap_point(self.axe, self.udid, x, y, post_delay=max(0.0, float(wait)))
+        else:
+            dev.tap_point(self.axe, self.udid, x, y)
         self.wait(wait)
 
     def tap_ocr(self, needle: str, wait=1.6, ymin=0.0, ymax=1.0) -> bool:
@@ -236,14 +461,21 @@ class Runner:
                 self.wait(1.0)
                 nodes = self.nodes()
             if dev.find(nodes, ident=ident):
-                ok = dev.tap_id(self.axe, self.udid, ident)
+                ok = (
+                    dev.tap_id(self.axe, self.udid, ident, post_delay=max(0.0, float(wait)))
+                    if wait < 0.5
+                    else dev.tap_id(self.axe, self.udid, ident)
+                )
                 self.wait(wait)
                 if ok:
                     return True, f"id:{ident}"
             if dev.find(nodes, prefix=ident):
                 hit = dev.find(nodes, prefix=ident)
                 key = hit.get("AXUniqueId")
-                dev.tap_id(self.axe, self.udid, key)
+                if wait < 0.5:
+                    dev.tap_id(self.axe, self.udid, key, post_delay=max(0.0, float(wait)))
+                else:
+                    dev.tap_id(self.axe, self.udid, key)
                 self.wait(wait)
                 return True, f"id~{ident}"
         if label:
@@ -262,14 +494,17 @@ class Runner:
         dev.swipe(self.axe, self.udid, w // 2, y1 * h, w // 2, y2 * h)
         self.wait(wait)
 
-    def back(self) -> bool:
+    def back(self, wait: Optional[float] = None) -> bool:
         if dev.find(self.nodes(), ident="BackButton"):
-            dev.tap_id(self.axe, self.udid, "BackButton")
-            self.wait(1.6)
+            if wait is not None and wait < 0.5:
+                dev.tap_id(self.axe, self.udid, "BackButton", post_delay=max(0.0, float(wait)))
+            else:
+                dev.tap_id(self.axe, self.udid, "BackButton")
+            self.wait(1.6 if wait is None else wait)
             return True
         w, h = self.size
         dev.swipe(self.axe, self.udid, 6, h // 2, w * 0.75, h // 2)
-        self.wait(1.4)
+        self.wait(1.4 if wait is None else wait)
         return True
 
     def restart(self) -> bool:
@@ -565,8 +800,31 @@ class Runner:
             log(f"  · 跳过危险点击 {label}")
             return
         target = {k: spec[k] for k in ("id", "label", "x", "y") if k in spec}
-        ok, how = self.tap(target, spec.get("wait", 2.0))
+        wait_for = spec.get("wait_for")
+        use_semantic = bool(isinstance(wait_for, dict) and self.semantic_snapshot_path)
+        fallback_wait = (
+            spec["wait"]
+            if "wait" in spec
+            else (wait_for.get("fallback_wait", 2.0) if isinstance(wait_for, dict) else 2.0)
+        )
+        ok, how = self.tap(target, 0.05 if use_semantic else fallback_wait)
         optional = bool(spec.get("optional"))
+        verdict = None if ok else ("optional-missing" if optional else "tap-failed")
+        step_note = ""
+        step_error = ""
+
+        if ok and use_semantic:
+            wf_ok, wf_detail, wf_verdict = self._apply_wait_for(wait_for, label, optional=optional)
+            how = f"{how} -> {wf_detail}"
+            if not wf_ok:
+                ok = False
+                verdict = wf_verdict
+                step_note = wf_detail
+                step_error = wf_detail
+            elif wf_verdict is not None:
+                verdict = wf_verdict
+                step_note = wf_detail
+
         if not ok and not optional:
             self._segment_tap_failed = label
         elif ok:
@@ -578,20 +836,59 @@ class Runner:
             ):
                 self._segment_tap_failed = None
         step = Step(id=label, title=f"点击 {label}", ok=ok or optional, how=how,
-                    verdict=None if ok else ("optional-missing" if optional else "tap-failed"))
+                    verdict=verdict, note=step_note, error=step_error)
         self.result.steps.append(step)
         log(f"  · 点击 {label} → {'ok' if ok else ('不存在（可选）' if optional else 'FAIL')} ({how})")
         if not ok and not optional:
             self.result.failures += 1
 
     def _op_swipe(self, spec, label):
-        self.swipe(spec.get("from", 0.75), spec.get("to", 0.32), spec.get("wait", 1.4))
-        self.result.steps.append(Step(id=label, title=f"滑动 {label}"))
+        wait_for = spec.get("wait_for")
+        use_semantic = bool(isinstance(wait_for, dict) and self.semantic_snapshot_path)
+        fallback_wait = (
+            spec["wait"]
+            if "wait" in spec
+            else (wait_for.get("fallback_wait", 1.4) if isinstance(wait_for, dict) else 1.4)
+        )
+        self.swipe(spec.get("from", 0.75), spec.get("to", 0.32), 0.05 if use_semantic else fallback_wait)
+        ok = True
+        how = ""
+        verdict = None
+        note = ""
+        error = ""
+        if use_semantic:
+            ok, how, verdict = self._apply_wait_for(wait_for, label, optional=bool(spec.get("optional")))
+            if not ok:
+                note = error = how
+            elif verdict is not None:
+                note = how
+        self.result.steps.append(Step(id=label, title=f"滑动 {label}", ok=ok, how=how,
+                                      verdict=verdict, note=note, error=error))
+        if not ok:
+            self.result.failures += 1
 
     def _op_type(self, spec, label):
+        wait_for = spec.get("wait_for")
+        use_semantic = bool(isinstance(wait_for, dict) and self.semantic_snapshot_path)
+        fallback_wait = (
+            spec["wait"]
+            if "wait" in spec
+            else (wait_for.get("fallback_wait", 0.8) if isinstance(wait_for, dict) else 0.8)
+        )
         ok = dev.type_text(self.axe, self.udid, spec["text"])
-        self.wait(0.8)
-        self.result.steps.append(Step(id=label, title=f"输入 {spec['text'][:20]}", ok=ok))
+        self.wait(0.05 if use_semantic else fallback_wait)
+        how = ""
+        verdict = None
+        note = ""
+        error = ""
+        if ok and use_semantic:
+            ok, how, verdict = self._apply_wait_for(wait_for, label, optional=bool(spec.get("optional")))
+            if not ok:
+                note = error = how
+            elif verdict is not None:
+                note = how
+        self.result.steps.append(Step(id=label, title=f"输入 {spec['text'][:20]}", ok=ok, how=how,
+                                      verdict=verdict, note=note, error=error))
         if not ok:
             self.result.failures += 1
 
@@ -619,6 +916,24 @@ class Runner:
     def _op_wait(self, spec, label):
         self.wait(float(spec.get("seconds", 1.5)))
 
+    def _op_wait_semantic(self, spec, label):
+        optional = bool(spec.get("optional"))
+        ok, detail = self.wait_semantic(spec, fallback_wait=spec.get("fallback_wait"))
+        verdict = None if ok else ("optional-timeout" if optional else "semantic-timeout")
+        step = Step(
+            id=label,
+            title=f"语义等待 {label}",
+            ok=ok or optional,
+            how=detail,
+            verdict=verdict,
+            note="" if ok else detail,
+            error="" if (ok or optional) else detail,
+        )
+        self.result.steps.append(step)
+        log(f"  · 语义等待 {label} → {'ok' if ok else ('超时（可选）' if optional else 'TIMEOUT')} ({detail})")
+        if not ok and not optional:
+            self.result.failures += 1
+
     def _op_expect(self, spec, label):
         text = self.screen_text()
         hit = all(match_text_rule(k, text) for k in spec["text"])
@@ -635,11 +950,68 @@ class Runner:
                 if a not in merged:
                     merged.append(a)
             self.flow.launch_args = merged
+        wait_for = spec.get("wait_for")
+        use_semantic = bool(isinstance(wait_for, dict) and self.semantic_snapshot_path)
+        if use_semantic:
+            if not self.bundle:
+                warn("没有 bundle id，跳过重启（流程从当前界面继续）")
+            else:
+                dev.terminate(self.udid, self.bundle)
+                self.wait(0.05)
+                if not dev.launch(self.udid, self.bundle, self.flow.launch_args):
+                    raise dev.ToolError(
+                        f"App 起不来：{self.bundle}。先确认已安装"
+                        f"（xcrun simctl install <UDID> <X.app>），或用 --app 指定构建产物。"
+                    )
+            self.wait(0.05)
+            ok, how, verdict = self._apply_wait_for(wait_for, label, optional=bool(spec.get("optional")))
+            self.result.steps.append(Step(
+                id=label,
+                title="重启 App",
+                ok=ok,
+                how=how,
+                verdict=verdict,
+                note="" if (ok and verdict is None) else how,
+                error="" if ok else how,
+            ))
+            if not ok:
+                self.result.failures += 1
+            return
+
         self.restart()
+        fallback = spec.get("wait")
+        if fallback is None and isinstance(wait_for, dict):
+            fallback = wait_for.get("fallback_wait")
+        if fallback is not None and float(fallback) > 0:
+            self.wait(float(fallback))
         self.result.steps.append(Step(id=label, title="重启 App"))
 
     def _op_back(self, spec, label):
-        self.back()
+        wait_for = spec.get("wait_for")
+        use_semantic = bool(isinstance(wait_for, dict) and self.semantic_snapshot_path)
+        if use_semantic:
+            self.back(wait=0.05)
+            ok, how, verdict = self._apply_wait_for(wait_for, label, optional=bool(spec.get("optional")))
+            self.result.steps.append(Step(
+                id=label,
+                title="返回",
+                ok=ok,
+                how=how,
+                verdict=verdict,
+                note="" if (ok and verdict is None) else how,
+                error="" if ok else how,
+            ))
+            if not ok:
+                self.result.failures += 1
+            return
+
+        fallback = spec.get("wait")
+        if fallback is None and isinstance(wait_for, dict):
+            fallback = wait_for.get("fallback_wait")
+        if fallback is not None:
+            self.back(wait=float(fallback))
+        else:
+            self.back()
         self.result.steps.append(Step(id=label, title="返回"))
 
     def _op_ensure(self, spec, label):

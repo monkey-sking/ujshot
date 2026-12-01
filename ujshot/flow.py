@@ -18,8 +18,20 @@ _HAN_RE = re.compile(r"[\u4e00-\u9fff]")
 _SHOT_ID_THREE_PART_RE = re.compile(r"^\d{2,3}[a-z]?-[^-/\s]+-[^-/\s]+$")
 _SHOT_ID_EN_RE = re.compile(r"^\d{2,3}[a-z]?-[a-z0-9]+(?:-[a-z0-9]+)+$")
 
-OPS = {"shot", "longshot", "tap", "swipe", "type", "wait", "expect", "launch", "back", "ensure",
+OPS = {"shot", "longshot", "tap", "swipe", "type", "wait", "wait_semantic", "expect", "launch", "back", "ensure",
        "clipboard", "key"}
+
+WAIT_FOR_OPS = ("tap", "launch", "swipe", "type", "back")
+
+SEMANTIC_SELECTOR_KEYS = ("ref", "component", "label", "label_contains", "value", "action", "is_enabled")
+SEMANTIC_PREDICATE_KEYS = frozenset(SEMANTIC_SELECTOR_KEYS) | frozenset({
+    "absent",
+    "include_hidden",
+    "timeout",
+    "poll_interval",
+    "fallback_wait",
+    "optional",
+})
 
 REQUIRED = {
     "shot": ("id",),
@@ -28,6 +40,7 @@ REQUIRED = {
     "swipe": (),
     "type": ("text",),
     "wait": (),
+    "wait_semantic": (),
     "expect": ("text",),
     "launch": (),
     "back": (),
@@ -97,6 +110,56 @@ def validate_shot_id(sid: str, style: str = "") -> Optional[str]:
     return None
 
 
+def _validate_semantic_predicate(
+    pred: Dict[str, Any],
+    ctx: str,
+    where: str,
+    allow_extra_keys: bool = False,
+) -> None:
+    if not allow_extra_keys:
+        unknown = sorted(set(pred.keys()) - SEMANTIC_PREDICATE_KEYS)
+        if unknown:
+            raise FlowError(
+                f"{ctx} 包含未知字段 {', '.join(unknown)}{where}；"
+                f"可用：{', '.join(sorted(SEMANTIC_PREDICATE_KEYS))}"
+            )
+
+    if not any(pred.get(k) is not None for k in SEMANTIC_SELECTOR_KEYS):
+        raise FlowError(
+            f"{ctx} 至少需要一个语义匹配条件（{' / '.join(SEMANTIC_SELECTOR_KEYS)}）{where}"
+        )
+
+    for str_key in ("ref", "component", "label_contains", "action"):
+        if str_key in pred and pred[str_key] is not None:
+            v = pred[str_key]
+            if not isinstance(v, str) or not v.strip():
+                raise FlowError(f"{ctx} {str_key} 必须是非空字符串：{v!r}{where}")
+
+    if "label" in pred and pred["label"] is not None:
+        if not isinstance(pred["label"], str):
+            raise FlowError(f"{ctx} label 必须是字符串：{pred['label']!r}{where}")
+
+    if "value" in pred and pred["value"] is not None:
+        if not isinstance(pred["value"], (str, int, float, bool)):
+            raise FlowError(f"{ctx} value 必须是标量值：{pred['value']!r}{where}")
+
+    for bool_key in ("is_enabled", "absent", "include_hidden", "optional"):
+        if bool_key in pred and pred[bool_key] is not None:
+            if not isinstance(pred[bool_key], bool):
+                raise FlowError(f"{ctx} {bool_key} 必须是布尔值：{pred[bool_key]!r}{where}")
+
+    for nonneg_key in ("timeout", "fallback_wait"):
+        if nonneg_key in pred and pred[nonneg_key] is not None:
+            nv = pred[nonneg_key]
+            if isinstance(nv, bool) or not isinstance(nv, (int, float)) or float(nv) < 0:
+                raise FlowError(f"{ctx} {nonneg_key} 必须是非负数字：{nv!r}{where}")
+
+    if "poll_interval" in pred and pred["poll_interval"] is not None:
+        pv = pred["poll_interval"]
+        if isinstance(pv, bool) or not isinstance(pv, (int, float)) or float(pv) <= 0:
+            raise FlowError(f"{ctx} poll_interval 必须是大于 0 的数字：{pv!r}{where}")
+
+
 def validate(data: Dict[str, Any], path: str = "", shot_id_style: str = "") -> None:
     where = f"（{path}）" if path else ""
     if not isinstance(data, dict):
@@ -144,6 +207,17 @@ def validate(data: Dict[str, Any], path: str = "", shot_id_style: str = "") -> N
                     nv = step[num_key]
                     if isinstance(nv, bool) or not isinstance(nv, (int, float)) or float(nv) < 0:
                         raise FlowError(f"第 {i} 步（longshot）{num_key} 必须是非负数字：{nv!r}{where}")
+        if op == "wait_semantic":
+            _validate_semantic_predicate(step, f"第 {i} 步（wait_semantic）", where, allow_extra_keys=True)
+        if "wait_for" in step and step["wait_for"] is not None:
+            if op not in WAIT_FOR_OPS:
+                raise FlowError(
+                    f"第 {i} 步（{op}）不支持 wait_for{where}；仅支持：{', '.join(WAIT_FOR_OPS)}"
+                )
+            wf = step["wait_for"]
+            if not isinstance(wf, dict):
+                raise FlowError(f"第 {i} 步（{op}）wait_for 必须是对象{where}")
+            _validate_semantic_predicate(wf, f"第 {i} 步（{op}）wait_for", where, allow_extra_keys=False)
         if op in ("tap", "ensure"):
             recovery = step.get("then") or []
             if isinstance(recovery, dict):

@@ -15,6 +15,7 @@ dependency on Python 3.9 (stdlib ``tomllib`` only exists from 3.11):
     [app]
     bundle_id = "com.example.app"
     state_path = "Documents/MyApp/state.json"   # relative to the data container
+    semantic_snapshot_path = "Documents/MyApp/semantic-snapshot.json"
 
     [device]
     name = "iPhone 18 Pro Max"
@@ -42,6 +43,7 @@ CONFIG_NAME = "ujshot.toml"
 class Config:
     bundle_id: str = ""
     state_path: str = ""              # relative to the app data container
+    semantic_snapshot_path: str = ""  # relative to the app data container
     device: str = "iPhone 18 Pro Max"
     appearance: str = "dark"
     out_dir: str = "ujshot-out"
@@ -125,6 +127,7 @@ def load(start: str = ".") -> Config:
         base = os.path.dirname(path)          # relative paths resolve next to the config
         cfg.bundle_id = flat.get("app.bundle_id", cfg.bundle_id)
         cfg.state_path = flat.get("app.state_path", cfg.state_path)
+        cfg.semantic_snapshot_path = flat.get("app.semantic_snapshot_path", cfg.semantic_snapshot_path)
         cfg.device = flat.get("device.name", cfg.device)
         cfg.appearance = flat.get("device.appearance", cfg.appearance)
         if "paths.out" in flat:
@@ -152,6 +155,8 @@ def load(start: str = ".") -> Config:
         cfg.device = os.environ["UJSHOT_DEVICE"]
     if os.environ.get("UJSHOT_OUT"):
         cfg.out_dir = os.environ["UJSHOT_OUT"]
+    if os.environ.get("UJSHOT_SEMANTIC_SNAPSHOT"):
+        cfg.semantic_snapshot_path = os.environ["UJSHOT_SEMANTIC_SNAPSHOT"]
 
     if not os.path.isabs(cfg.out_dir):
         cfg.out_dir = os.path.join(base, cfg.out_dir)
